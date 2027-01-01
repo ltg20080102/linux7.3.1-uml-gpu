@@ -554,8 +554,8 @@ unimplemented:
 - guest dma-buf export/import, PRIME and image/modifier paths; the host lacks
   `VK_EXT_image_drm_format_modifier` and guest Venus does not expose that
   extension (nor AHB);
-- the guest kernel is built without `CONFIG_DRM_SYNCOBJ`; Mesa falls back to
-  simulated timeline sync;
+- the guest virtio-gpu supports DRM timeline syncobj, but this round only
+  explicitly checked a fence, not a timeline semaphore path;
 - host Turnip, AHB emulation, `virgl_renderer_resource_import_blob` and
   UDMABUF-based host memory import were not needed and remain pending;
 - display/scanout/EDID, KMS/VT coexistence, input, WSI and Android app
