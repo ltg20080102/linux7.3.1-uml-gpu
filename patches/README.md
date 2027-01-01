@@ -77,3 +77,28 @@ which orders the guest-side mapping registration before the guest can mmap.
 The matching guest changes live in the `um-arm64-host-visible` kernel branch
 (`virtio_uml` shared-memory region, slave-request fd handling and a
 phys-mapping registry in `arch/um/kernel/physmem.c`).
+
+## `uml-android-virtual-screen.patch`
+
+Local patch applied after the host-visible patch, against the resulting
+`android/gpu_device.c`, SHA256
+`5d171ac37114c26fd9afb353a1d85aca7a07bcae7cc6563e8f640775f56df9b4`.
+
+It adds two opt-in variables that leave the 3-argument headless helper and the
+5-argument Android app screen unchanged:
+
+- `UML_GPU_VIRTUAL_SCREEN=1`: in 3-argument mode the helper creates its own
+  `UML_VIDEO_SIZE` mailbox (a memfd, mapped as `screen`) and a frame eventfd, so
+  `GET_CONFIG.num_scanouts` becomes 1, `GET_EDID`/`SET_SCANOUT`/`RESOURCE_FLUSH`
+  are enabled and an ADB-only test has a scanout without the Android app.  The
+  existing 5-argument `gpu_device LIBRARY SOCKET SCREEN_FD READY_FD` path is
+  untouched.
+- `UML_GPU_SCREEN_DUMP=<path>`: after every shown frame, atomically write the
+  composed 480x800 mailbox frame as a binary PPM (P6, RGB) to `<path>`, for
+  frame evidence pulled over ADB.  It also works with the 5-argument screen.
+  Errors are printed as `SCREEN_DUMP_FAILED=...`; the frame count is printed on
+  exit as `SCREEN_DUMP_FRAMES=<n>`.
+
+The helper still passes every guest command through the standard
+host-visible/Venus code; only the source of the scanout mailbox and the PPM
+dump are new.

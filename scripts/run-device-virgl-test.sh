@@ -22,6 +22,13 @@
 #   --vkcube-wsi WSI  vkcube --wsi value (display, wayland, xcb, xlib).
 #   --xvfb BIN       push a local Xvfb binary into the guest session directory;
 #                    for --vkcube-wsi xcb/xlib the guest starts it on :99.
+#   --virtual-screen 3-argument helper mode creates its own 480x800 scanout
+#                    mailbox (UML_GPU_VIRTUAL_SCREEN=1); required for --gui.
+#   --screen-dump PATH  helper writes each shown frame as a PPM to PATH
+#                    (UML_GPU_SCREEN_DUMP); pulled back to the log directory.
+#   --gui            run the KMS/Xorg/LightDM/XFCE path in the guest session
+#                    (needs --host-visible --virtual-screen and a VT=y kernel).
+#                    The host helper dumps the scanout frame as a PPM.
 #   --keep-bound     skip the guest unbind shutdown workaround (panic test).
 #
 # The device rootfs image is a test copy (default /data/local/tmp/armbian.ext4).
@@ -44,6 +51,9 @@ HOST_VISIBLE=0
 HOST_VISIBLE_MB=${HOST_VISIBLE_MB:-1024}
 VKCUBE_WSI=
 XVFB_BIN=
+VIRTUAL_SCREEN=0
+SCREEN_DUMP=
+GUI=0
 
 die() { echo "run-device-virgl-test: $*" >&2; exit 1; }
 
@@ -68,12 +78,21 @@ while [ $# -gt 0 ]; do
         --vkcube) VKCUBE_WSI=${VKCUBE_WSI:-display}; shift ;;
         --vkcube-wsi) VKCUBE_WSI=${2:?}; shift 2 ;;
         --xvfb) XVFB_BIN=${2:?}; shift 2 ;;
+        --virtual-screen) VIRTUAL_SCREEN=1; shift ;;
+        --screen-dump) SCREEN_DUMP=${2:?}; shift 2 ;;
+        --gui) GUI=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown argument: $1 (try --help)" ;;
     esac
 done
 if [ "$HOST_VISIBLE" = 1 ]; then
     VENUS=1
+fi
+if [ "$GUI" = 1 ]; then
+    HOST_VISIBLE=1
+    VENUS=1
+    VIRTUAL_SCREEN=1
+    [ -n "$SCREEN_DUMP" ] || SCREEN_DUMP="$DEVICE_DIR/screen.ppm"
 fi
 
 ADB_ARGS=()
@@ -169,6 +188,14 @@ adb shell "rm -f '$DEVICE_DIR/session/session.log' '$DEVICE_DIR/session/gles.out
     '$DEVICE_DIR/session/vkcube.out' '$DEVICE_DIR/session/vkcube.err' \
     '$DEVICE_DIR/session/vkcube-help.out' \
     '$DEVICE_DIR/session/xvfb.out' \
+    '$DEVICE_DIR/session/Xorg.log' '$DEVICE_DIR/session/xorg.out' \
+    '$DEVICE_DIR/session/xfce.out' '$DEVICE_DIR/session/lightdm.log' \
+    '$DEVICE_DIR/session/lightdm-log.txt' '$DEVICE_DIR/session/lightdm-config' \
+    '$DEVICE_DIR/session/xfce-shot.png' '$DEVICE_DIR/session/xfce-shot.err' \
+    '$DEVICE_DIR/session/lightdm-x0.log' '$DEVICE_DIR/session/Xorg-ldm.log' \
+    '$DEVICE_DIR/session/dbus.out' \
+    '$DEVICE_DIR/screen.ppm' '$DEVICE_DIR/screen.ppm.tmp' \
+    '$DEVICE_DIR'/screen.ppm.[0-9]* \
     '$DEVICE_DIR/boot-gpu.out' '$DEVICE_DIR/virgl-test/helper.log'" >/dev/null
 
 extra_env="UMLGPU_VENUS='$VENUS'"
@@ -185,6 +212,15 @@ if [ "$HOST_VISIBLE" = 1 ]; then
 fi
 if [ -n "$VKCUBE_WSI" ]; then
     extra_env="$extra_env UMLGPU_VKCUBE='$VKCUBE_WSI'"
+fi
+if [ "$VIRTUAL_SCREEN" = 1 ]; then
+    extra_env="$extra_env UMLGPU_VIRTUAL_SCREEN='1'"
+fi
+if [ -n "$SCREEN_DUMP" ]; then
+    extra_env="$extra_env UMLGPU_SCREEN_DUMP='$SCREEN_DUMP'"
+fi
+if [ "$GUI" = 1 ]; then
+    extra_env="$extra_env UMLGPU_GUI='1'"
 fi
 
 echo "=== device run ==="
@@ -203,6 +239,13 @@ pull_file() {
     fi
 }
 
+# Binary files (PPM frames, PNG screenshots) must not have CR bytes stripped.
+pull_bin() {
+    local remote=$1 local=$2
+    adb exec-out cat "$remote" > "$local" 2>/dev/null ||
+        adb shell "cat '$remote'" > "$local" 2>/dev/null || true
+}
+
 pull_file "$DEVICE_DIR/boot-gpu.out" "$LOGDIR/boot-gpu.out"
 pull_file "$DEVICE_DIR/virgl-test/helper.log" "$LOGDIR/helper.log"
 pull_file "$DEVICE_DIR/session/session.log" "$LOGDIR/session.log"
@@ -219,6 +262,83 @@ pull_file "$DEVICE_DIR/session/vkcube.out" "$LOGDIR/vkcube.out"
 pull_file "$DEVICE_DIR/session/vkcube.err" "$LOGDIR/vkcube.err"
 pull_file "$DEVICE_DIR/session/vkcube-help.out" "$LOGDIR/vkcube-help.out"
 pull_file "$DEVICE_DIR/session/xvfb.out" "$LOGDIR/xvfb.out"
+pull_file "$DEVICE_DIR/session/Xorg.log" "$LOGDIR/Xorg.log"
+pull_file "$DEVICE_DIR/session/xorg.out" "$LOGDIR/xorg.out"
+pull_file "$DEVICE_DIR/session/xfce.out" "$LOGDIR/xfce.out"
+pull_file "$DEVICE_DIR/session/lightdm.log" "$LOGDIR/lightdm.log"
+pull_file "$DEVICE_DIR/session/lightdm-log.txt" "$LOGDIR/lightdm-log.txt"
+pull_file "$DEVICE_DIR/session/lightdm-x0.log" "$LOGDIR/lightdm-x0.log"
+pull_file "$DEVICE_DIR/session/Xorg-ldm.log" "$LOGDIR/Xorg-ldm.log"
+pull_file "$DEVICE_DIR/session/lightdm-config" "$LOGDIR/lightdm-config"
+pull_bin "$DEVICE_DIR/session/xfce-shot.png" "$LOGDIR/xfce-shot.png"
+pull_file "$DEVICE_DIR/session/xfce-shot.err" "$LOGDIR/xfce-shot.err"
+pull_file "$DEVICE_DIR/session/dbus.out" "$LOGDIR/dbus.out"
+if [ "$VIRTUAL_SCREEN" = 1 ]; then
+    # The helper keeps a ring of changed scanout frames as PPM files.
+    dump_ring=$(adb shell "ls '$DEVICE_DIR'/screen.ppm.[0-9]* 2>/dev/null || true" |
+        tr -d '\r')
+    for remote in $dump_ring; do
+        pull_bin "$remote" "$LOGDIR/$(basename "$remote")"
+    done
+fi
+
+if [ "$GUI" = 1 ]; then
+    # Build a PNG evidence image and a contact sheet from the PPM ring.  This
+    # is optional: the PPM frames remain the raw evidence when PIL is absent.
+    python3 - "$LOGDIR" <<'PY' || true
+import glob, os, sys
+try:
+    from PIL import Image
+except Exception:
+    raise SystemExit(0)
+logdir = sys.argv[1]
+files = sorted(glob.glob(os.path.join(logdir, "screen.ppm.[0-9]*")))
+frames = []
+for path in files:
+    try:
+        im = Image.open(path).convert("RGB")
+    except Exception:
+        continue
+    colors = len(im.getcolors(maxcolors=1 << 20) or [])
+    frames.append((colors, path, im))
+if not frames:
+    raise SystemExit(0)
+frames.sort(key=lambda item: (-item[0], item[1]))
+best_colors, best_path, best = frames[0]
+best.save(os.path.join(logdir, "screen.png"))
+with open(os.path.join(logdir, "screen-frames.txt"), "w") as out:
+    out.write("frame_count=%d best=%s colors=%d\n" %
+              (len(frames), os.path.basename(best_path), best_colors))
+    for colors, path, _ in frames:
+        out.write("%s colors=%d\n" % (os.path.basename(path), colors))
+if len(frames) > 1:
+    cols = min(4, len(frames))
+    rows = (len(frames) + cols - 1) // cols
+    tw, th = 240, 400
+    sheet = Image.new("RGB", (cols * tw, rows * th), (32, 32, 32))
+    for index, (_, _, im) in enumerate(frames[:cols * rows]):
+        sheet.paste(im.resize((tw - 4, th - 4)), ((index % cols) * tw + 2,
+                                                  (index // cols) * th + 2))
+    sheet.save(os.path.join(logdir, "screen-contact-sheet.png"))
+shot = os.path.join(logdir, "xfce-shot.png")
+if os.path.exists(shot):
+    a = Image.open(shot).convert("RGB").resize((480, 800))
+    b = best.resize((480, 800))
+    ap, bp = a.load(), b.load()
+    diff = 0
+    total = 480 * 800
+    for y in range(800):
+        for x in range(480):
+            pa, pb = ap[x, y], bp[x, y]
+            if abs(pa[0] - pb[0]) + abs(pa[1] - pb[1]) + abs(pa[2] - pb[2]) > 48:
+                diff += 1
+    with open(os.path.join(logdir, "screen-compare.txt"), "w") as out:
+        out.write("guest_screenshot=%s scanout_frame=%s\n" %
+                  (os.path.basename(shot), os.path.basename(best_path)))
+        out.write("pixels_differing_gt48=%d of %d (%.1f%%)\n" %
+                  (diff, total, 100.0 * diff / total))
+PY
+fi
 
 failures=0
 pass() { echo "PASS: $*"; }
@@ -379,6 +499,70 @@ if [ -n "$VKCUBE_WSI" ]; then
     if [ -n "$XVFB_BIN" ] &&
         { [ "$VKCUBE_WSI" = "xcb" ] || [ "$VKCUBE_WSI" = "xlib" ]; }; then
         need "$LOGDIR/session.log" "XVFB_READY=1" "guest Xvfb started"
+    fi
+fi
+
+if [ "$GUI" = 1 ]; then
+    need "$LOGDIR/helper.log" "Virtual screen enabled" \
+        "host helper created the virtual scanout"
+    need "$LOGDIR/helper.log" "Screen dump enabled" \
+        "host helper dumps scanout frames"
+    need "$LOGDIR/boot-gpu.out" "number of scanouts: 1" \
+        "guest sees one scanout"
+    need "$LOGDIR/boot-gpu.out" "+edid" "guest negotiated EDID"
+    need "$LOGDIR/session.log" "CONNECTOR=card0-Virtual-1 status=connected" \
+        "guest KMS connector is connected"
+    need "$LOGDIR/session.log" "KMS_CONNECTOR_READY=1" \
+        "guest KMS connector is ready with card0 and fb0"
+    need "$LOGDIR/session.log" "FB0_READY=1" "guest has /dev/fb0"
+    need "$LOGDIR/session.log" "XFCE_READY=1" \
+        "guest XFCE session, panel and window manager are running"
+    need "$LOGDIR/session.log" "GUI_PROC=xfce4-panel" "xfce4-panel is running"
+    need "$LOGDIR/session.log" "GUI_PROC=xfwm4" "xfwm4 is running"
+    need "$LOGDIR/session.log" "XORG_STOPPED=1" "Xorg stopped before poweroff"
+    need "$LOGDIR/session.log" "LIGHTDM_XFCE_READY=1" \
+        "LightDM started Xorg and the autologin XFCE session"
+    need "$LOGDIR/session.log" "LIGHTDM_OK=1" "LightDM path succeeded (not the fallback)"
+    need "$LOGDIR/session.log" "GUI_PROC=lightdm" "lightdm is running"
+    need "$LOGDIR/lightdm.log" "Launching X Server" "lightdm started the X server"
+    need "$LOGDIR/lightdm.log" "Started with service 'lightdm-autologin'" \
+        "lightdm started the autologin PAM session"
+    need "$LOGDIR/Xorg-ldm.log" "Output Virtual-1 connected" \
+        "LightDM's Xorg reached the virtio-gpu modesetting output"
+    need "$LOGDIR/Xorg-ldm.log" "using initial mode 480x800" \
+        "LightDM's Xorg set the 480x800 mode"
+    if grep -q '^LIGHTDM_OK=1$' "$LOGDIR/session.log"; then
+        pass "Xorg modesetting :0 was started by LightDM (no manual fallback)"
+    else
+        fail "LightDM path failed; the manual Xorg fallback was used"
+        need "$LOGDIR/session.log" "XORG_READY=1" "manual fallback Xorg socket appeared"
+        need "$LOGDIR/Xorg.log" "Output Virtual-1 connected" \
+            "manual fallback Xorg reached the modesetting output"
+        need "$LOGDIR/Xorg.log" "using initial mode 480x800" \
+            "manual fallback Xorg set the 480x800 mode"
+    fi
+    need "$LOGDIR/session.log" "xrandr" "guest xrandr probe ran"
+    if [ -f "$LOGDIR/xfce-shot.png" ]; then
+        pass "guest X screenshot captured (xfce-shot.png)"
+    else
+        fail "guest X screenshot missing"
+    fi
+    if [ -f "$LOGDIR/screen-compare.txt" ]; then
+        pass "guest X screenshot and host scanout frame compared"
+        sed -n '1,3p' "$LOGDIR/screen-compare.txt"
+    fi
+    if [ -f "$LOGDIR/screen-frames.txt" ]; then
+        colors=$(sed -n '1s/.*colors=//p' "$LOGDIR/screen-frames.txt")
+        if [ -n "$colors" ] && [ "$colors" -gt 2 ] 2>/dev/null; then
+            pass "scanout frame is non-monochrome ($colors colours)"
+        else
+            fail "scanout frame is monochrome or missing (colours=${colors:-none})"
+        fi
+        if [ -f "$LOGDIR/screen.png" ]; then
+            pass "scanout evidence PNG built ($LOGDIR/screen.png)"
+        fi
+    else
+        fail "no scanout PPM frames were pulled back from the device"
     fi
 fi
 

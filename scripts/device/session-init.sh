@@ -207,6 +207,269 @@ if [ "$vkcube" = 1 ]; then
     fi
 fi
 
+# --- GUI/KMS test --------------------------------------------------------
+# The kernel argument uml_gpu_gui=1 requests the display path: the host helper
+# was started with UML_GPU_VIRTUAL_SCREEN=1 (so GET_CONFIG.num_scanouts=1 and
+# an EDID exists).  Check the KMS state, start Xorg on the modesetting driver
+# (no VT switching, the VT is only used to open the DRM device), then run the
+# rootfs XFCE session as the unprivileged uml user.  The picture the guest
+# scans out is written as a PPM by the host helper (UML_GPU_SCREEN_DUMP) and
+# pulled by the host runner.  Nothing is installed and the rootfs stays
+# read-only: all writable state lives in the tmpfs /tmp.
+gui=0
+for arg in $(cat /proc/cmdline); do
+    [ "$arg" = "uml_gpu_gui=1" ] && gui=1
+done
+echo "GUI_GUEST_WANTED=$gui"
+wait_proc() {
+    want=$1
+    for p in /proc/[0-9]*; do
+        [ -r "$p/comm" ] || continue
+        [ "$(cat "$p/comm" 2>/dev/null)" = "$want" ] && return 0
+    done
+    return 1
+}
+if [ "$gui" = 1 ]; then
+    echo "--- KMS / fbdev state"
+    ls -l /dev/dri /dev/fb0 /dev/tty0 /dev/tty1 /dev/tty2 /dev/tty7 2>&1
+    ls -l /sys/class/graphics 2>&1
+    echo "--- /sys/class/drm connectors"
+    for c in /sys/class/drm/card*-*; do
+        [ -d "$c" ] || continue
+        echo "CONNECTOR=$(basename "$c") status=$(cat "$c/status" 2>/dev/null) enabled=$(cat "$c/enabled" 2>/dev/null) modes=$(tr '\n' ' ' <"$c/modes" 2>/dev/null)"
+    done
+    kms=0
+    if [ -c /dev/dri/card0 ] && [ -c /dev/fb0 ]; then
+        for c in /sys/class/drm/card*-*; do
+            [ -d "$c" ] || continue
+            [ "$(cat "$c/status" 2>/dev/null)" = "connected" ] && kms=1
+        done
+    fi
+    echo "KMS_CONNECTOR_READY=$kms"
+    echo "FB0_READY=$([ -c /dev/fb0 ] && echo 1 || echo 0)"
+
+    mkdir -p /tmp/.X11-unix 2>/dev/null
+    chmod 1777 /tmp/.X11-unix 2>/dev/null
+    rm -f /tmp/.X11-unix/X0 2>/dev/null
+    mkdir -p /tmp/home-uml /tmp/run-uml /tmp/cache-uml /tmp/xfce-config 2>/dev/null
+    chown 1000:1000 /tmp/home-uml /tmp/run-uml /tmp/cache-uml 2>/dev/null
+    chmod 700 /tmp/run-uml 2>/dev/null
+
+    # Writable per-user state: the rootfs is read-only, so HOME and all XDG
+    # directories live in the tmpfs.
+    mkdir -p /tmp/home-uml/.config /tmp/home-uml/.local/share /tmp/run-uml \
+        /tmp/cache-uml 2>/dev/null
+    chown -R 1000:1000 /tmp/home-uml /tmp/run-uml /tmp/cache-uml 2>/dev/null
+    chmod 700 /tmp/run-uml 2>/dev/null
+    user_env="HOME=/tmp/home-uml DISPLAY=:0 XDG_RUNTIME_DIR=/tmp/run-uml \
+XDG_CACHE_HOME=/tmp/cache-uml XDG_CONFIG_HOME=/tmp/home-uml/.config \
+XDG_DATA_HOME=/tmp/home-uml/.local/share XDG_SESSION_TYPE=x11 \
+MESA_SHADER_CACHE_DISABLE=true"
+
+    # The image is read-only, but Xorg insists on writing /var/log/Xorg.0.log
+    # before it parses any command line log option.  Give /var/log a tmpfs so
+    # both the manual Xorg and the one LightDM starts can write their logs.
+    mount -t tmpfs tmpfs /var/log 2>/dev/null || true
+    echo "VAR_LOG_FSTYPE=$(awk '$2=="/var/log"{print $3}' /proc/mounts)"
+
+    # LightDM and Xorg look for the system bus; start our own (no systemd).
+    mkdir -p /run/dbus 2>/dev/null
+    dbus-daemon --system --fork >"$OUT/dbus.out" 2>&1
+    echo "SYSTEM_DBUS_READY=$([ -S /run/dbus/system_bus_socket ] && echo 1 || echo 0)"
+
+    # Probe the X session: outputs, windows and clients, as the uml user.
+    x_probe() {
+        echo "--- xrandr"
+        runuser -u uml -- env $user_env xrandr --current 2>&1 | head -20
+        echo "--- xwininfo tree"
+        runuser -u uml -- env $user_env xwininfo -root -tree 2>&1 | head -80
+        echo "--- xlsclients"
+        runuser -u uml -- env $user_env xlsclients 2>&1 | head -20
+        echo "--- wm / desktop properties"
+        runuser -u uml -- env $user_env xprop -root _NET_SUPPORTING_WM_CHECK \
+            _NET_WM_NAME _NET_CLIENT_LIST 2>&1 | head -20
+    }
+
+    # LightDM config, autologin into the rootfs xfce session.  All writable
+    # state (run/log/cache, Xauthority) is redirected to the tmpfs; the
+    # session wrapper gives the unprivileged user writable HOME/XDG dirs.
+    mkdir -p /tmp/lightdm-run /tmp/lightdm-log /tmp/lightdm-cache
+    chmod 755 /tmp/lightdm-run
+    cat >/tmp/lightdm.conf <<'LDM'
+[LightDM]
+run-directory=/tmp/lightdm-run
+log-directory=/tmp/lightdm-log
+cache-directory=/tmp/lightdm-cache
+user-authority-in-system-dir=true
+sessions-directory=/usr/share/xsessions
+[Seat:*]
+type=local
+user-session=xfce
+autologin-user=uml
+autologin-user-timeout=0
+autologin-session=xfce
+session-wrapper=/tmp/lightdm-session
+xserver-command=X -core -logfile /tmp/lightdm-log/Xorg-ldm.log
+LDM
+    cat >/tmp/lightdm-session <<'LDS'
+#!/bin/sh
+export HOME=/tmp/home-uml
+export XDG_RUNTIME_DIR=/tmp/run-uml
+export XDG_CACHE_HOME=/tmp/cache-uml
+export XDG_CONFIG_HOME=/tmp/home-uml/.config
+export XDG_DATA_HOME=/tmp/home-uml/.local/share
+export XDG_SESSION_TYPE=x11
+export MESA_SHADER_CACHE_DISABLE=true
+exec /usr/sbin/lightdm-session "$@"
+LDS
+    chmod 755 /tmp/lightdm-session
+    rm -f /tmp/.X11-unix/X0 /tmp/lightdm-run/.X0-lock 2>/dev/null
+    cp /tmp/lightdm.conf "$OUT/lightdm-config" 2>/dev/null || true
+
+    lightdm_ready=0
+    /usr/sbin/lightdm --config=/tmp/lightdm.conf --debug \
+        >"$OUT/lightdm.log" 2>&1 &
+    lightdm_pid=$!
+    i=0
+    while [ "$i" -lt 450 ]; do
+        wait_proc xfce4-session && wait_proc xfce4-panel && { lightdm_ready=1; break; }
+        kill -0 "$lightdm_pid" 2>/dev/null || break
+        sleep 0.2
+        i=$((i + 1))
+    done
+    echo "LIGHTDM_XFCE_READY=$lightdm_ready"
+    cp /tmp/lightdm-log/lightdm.log "$OUT/lightdm-log.txt" 2>/dev/null || true
+    # The X server started by LightDM logs here; its exit reason is essential.
+    cp /tmp/lightdm-log/x-0.log "$OUT/lightdm-x0.log" 2>/dev/null || true
+
+    xorg_ready=0
+    xfce_ready=0
+    xorg_pid=
+    if [ "$lightdm_ready" != 1 ]; then
+        echo "LIGHTDM_OK=0"
+        echo "--- lightdm log tail"
+        tail -60 /tmp/lightdm-log/lightdm.log 2>/dev/null
+        echo "--- lightdm X server log (x-0.log)"
+        cat /tmp/lightdm-log/x-0.log 2>/dev/null | tail -80
+        echo "--- lightdm Xorg log (Xorg-ldm.log)"
+        cat /tmp/lightdm-log/Xorg-ldm.log 2>/dev/null | tail -80
+        # Stop the failed LightDM and whatever X server it started, so the
+        # manual fallback can bind display :0.
+        pkill -TERM -x lightdm 2>/dev/null || true
+        sleep 1
+        pkill -KILL -x lightdm 2>/dev/null || true
+        pkill -TERM -x Xorg 2>/dev/null || true
+        pkill -TERM -x xfce4-session 2>/dev/null || true
+        pkill -TERM -x xfwm4 2>/dev/null || true
+        pkill -TERM -x xfce4-panel 2>/dev/null || true
+        i=0
+        while wait_proc Xorg && [ "$i" -lt 25 ]; do sleep 0.2; i=$((i + 1)); done
+        pkill -KILL -x Xorg 2>/dev/null || true
+        rm -f /tmp/.X11-unix/X0 /tmp/lightdm-run/.X0-lock 2>/dev/null
+
+        echo "LIGHTDM_FALLBACK=manual Xorg + startxfce4"
+        Xorg :0 -novtswitch -sharevts -ac -nolisten tcp -logfile /tmp/Xorg.log \
+            >"$OUT/xorg.out" 2>&1 &
+        xorg_pid=$!
+        i=0
+        while [ "$i" -lt 600 ]; do
+            [ -S /tmp/.X11-unix/X0 ] && { xorg_ready=1; break; }
+            kill -0 "$xorg_pid" 2>/dev/null || break
+            sleep 0.2
+            i=$((i + 1))
+        done
+        echo "XORG_READY=$xorg_ready"
+        echo "XORG_PID_ALIVE=$([ -d "/proc/$xorg_pid" ] && echo 1 || echo 0)"
+        cp /tmp/Xorg.log "$OUT/Xorg.log" 2>/dev/null || true
+        grep -Ei 'modesetting|virtio|card0|EE|WW|Fatal|error|Screen 0|Output' \
+            /tmp/Xorg.log 2>/dev/null | head -80
+        if [ "$xorg_ready" = 1 ]; then
+            runuser -u uml -- env $user_env /usr/bin/startxfce4 \
+                >"$OUT/xfce.out" 2>&1 &
+            i=0
+            while [ "$i" -lt 300 ]; do
+                wait_proc xfce4-session && wait_proc xfce4-panel && { xfce_ready=1; break; }
+                sleep 0.2
+                i=$((i + 1))
+            done
+            echo "XFCE_READY=$xfce_ready"
+        fi
+    else
+        echo "LIGHTDM_OK=1"
+        xorg_ready=1
+        xfce_ready=1
+        Xorg_LOG=/tmp/lightdm-log/lightdm.log
+    fi
+
+    if [ "$xfce_ready" = 1 ]; then
+        # Let the panel and window manager paint their first frames before the
+        # diagnostics and the guest screenshot, so the PPM ring captures them.
+        sleep 8
+        echo "--- GUI processes"
+        for p in /proc/[0-9]*; do
+            [ -r "$p/comm" ] || continue
+            case "$(cat "$p/comm" 2>/dev/null)" in
+                Xorg|lightdm|xfce4-session|xfce4-panel|xfwm4|xfdesktop|xfce4-notifyd|dbus-daemon)
+                    echo "GUI_PROC=$(cat "$p/comm" 2>/dev/null) pid=${p##*/}"
+                    ;;
+            esac
+        done
+        x_probe
+        # Independent guest-side screenshot through the X server, to compare
+        # with the scanout PPM dumped by the host helper.
+        runuser -u uml -- env $user_env xfce4-screenshooter -f -s /tmp/xfce-shot.png \
+            >"$OUT/xfce-shot.err" 2>&1
+        echo "SCREENSHOOTER_RC=$?"
+        cp /tmp/xfce-shot.png "$OUT/xfce-shot.png" 2>/dev/null || true
+        ls -l /tmp/xfce-shot.png 2>/dev/null
+        echo "--- xfce output"
+        head -40 "$OUT/xfce.out" 2>/dev/null
+        # Xorg keeps writing after the X socket appears; refresh both logs now
+        # that the session has fully started.
+        cp /tmp/Xorg.log "$OUT/Xorg.log" 2>/dev/null || true
+        cp /tmp/lightdm-log/x-0.log "$OUT/lightdm-x0.log" 2>/dev/null || true
+        cp /tmp/lightdm-log/Xorg-ldm.log "$OUT/Xorg-ldm.log" 2>/dev/null || true
+        cp /tmp/lightdm-log/lightdm.log "$OUT/lightdm-log.txt" 2>/dev/null || true
+        echo "--- session processes"
+        ps -ef 2>/dev/null | grep -E 'Xorg|xfce|lightdm|dbus' | grep -v grep | head -30
+        # Stop the session and the X server cleanly.
+        pkill -TERM -x xfce4-session 2>/dev/null || true
+        pkill -TERM -x xfwm4 2>/dev/null || true
+        pkill -TERM -x xfce4-panel 2>/dev/null || true
+        sleep 1
+        if [ "$lightdm_ready" = 1 ]; then
+            pkill -TERM -x lightdm 2>/dev/null || true
+            i=0
+            while kill -0 "$lightdm_pid" 2>/dev/null && [ "$i" -lt 25 ]; do
+                sleep 0.2
+                i=$((i + 1))
+            done
+            pkill -KILL -x lightdm 2>/dev/null || true
+        fi
+        if [ -n "$xorg_pid" ]; then
+            kill -TERM "$xorg_pid" 2>/dev/null || true
+        else
+            pkill -TERM -x Xorg 2>/dev/null || true
+        fi
+        i=0
+        while wait_proc Xorg && [ "$i" -lt 25 ]; do
+            sleep 0.2
+            i=$((i + 1))
+        done
+        pkill -KILL -x Xorg 2>/dev/null || true
+        pkill -KILL -x xfce4-session 2>/dev/null || true
+        pkill -KILL -x xfwm4 2>/dev/null || true
+        pkill -KILL -x xfce4-panel 2>/dev/null || true
+        echo "XORG_STOPPED=1"
+        echo "SESSION_STOPPED=1"
+    else
+        echo "--- Xorg log tail"
+        tail -60 /tmp/Xorg.log 2>/dev/null
+        echo "--- xorg.out"
+        head -40 "$OUT/xorg.out" 2>/dev/null
+    fi
+fi
+
 # 7.3.1 unregisters the virtio-gpu DRM device twice: once from
 # virtio_gpu_shutdown() during device_shutdown, then again from
 # virtio_gpu_remove() when UML tears its platform drivers down.  The second

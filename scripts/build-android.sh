@@ -108,6 +108,8 @@ patch --batch --forward -d "$HELPER_SRC" -p1 \
     < "$ROOT/patches/uml-android-venus.patch"
 patch --batch --forward -d "$HELPER_SRC" -p1 \
     < "$ROOT/patches/uml-android-host-visible.patch"
+patch --batch --forward -d "$HELPER_SRC" -p1 \
+    < "$ROOT/patches/uml-android-virtual-screen.patch"
 
 clang --target="aarch64-linux-android${ANDROID_API}" \
     --sysroot="$TOOLCHAIN/sysroot" -L"$CLANG_RUNTIME" \
@@ -135,14 +137,17 @@ cp "$BUILD/virgl-src/subprojects/libepoxy/COPYING" "$ART/licenses/COPYING-libepo
     echo "helper_patch_sha256=$UML_ANDROID_HELPER_PATCH_SHA256"
     echo "host_visible_patch=patches/uml-android-host-visible.patch"
     echo "host_visible_patch_sha256=$UML_ANDROID_HOST_VISIBLE_PATCH_SHA256"
+    echo "virtual_screen_patch=patches/uml-android-virtual-screen.patch"
+    echo "virtual_screen_patch_sha256=$UML_ANDROID_VIRTUAL_SCREEN_PATCH_SHA256"
     echo "libepoxy_version=$LIBEPOXY_VERSION"
     echo "meson_version=$MESON_VERSION"
     echo "meson_url=$MESON_URL"
     echo "meson_sha256=$MESON_SHA256"
-    echo "helper_arguments=headless: gpu_device LIBRARY SOCKET; UML_GPU_VENUS=1 enables Venus; UML_GPU_HOST_VISIBLE=1 adds the host-visible shared memory region"
+    echo "helper_arguments=headless: gpu_device LIBRARY SOCKET; UML_GPU_VENUS=1 enables Venus; UML_GPU_HOST_VISIBLE=1 adds the host-visible shared memory region; UML_GPU_VIRTUAL_SCREEN=1 creates a virtual scanout; 5-argument app screen remains supported"
     echo "helper_host_visible=UML_GPU_HOST_VISIBLE=1, UML_GPU_HOST_VISIBLE_MB (default 1024)"
+    echo "helper_virtual_screen=UML_GPU_VIRTUAL_SCREEN=1 (3-argument mode), UML_GPU_SCREEN_DUMP=<path> writes P6 PPM"
     echo "virglrenderer_platforms=egl"
-    echo "helper_runtime_env=UML_GPU_VENUS, RENDER_SERVER_EXEC_PATH, UML_GPU_HOST_VISIBLE, UML_GPU_HOST_VISIBLE_MB"
+    echo "helper_runtime_env=UML_GPU_VENUS, RENDER_SERVER_EXEC_PATH, UML_GPU_HOST_VISIBLE, UML_GPU_HOST_VISIBLE_MB, UML_GPU_VIRTUAL_SCREEN, UML_GPU_SCREEN_DUMP"
     echo "files:"
     (cd "$ART" && sha256sum gpu_device libvirglrenderer.so virgl_render_server)
 } > "$ART/MANIFEST.txt"

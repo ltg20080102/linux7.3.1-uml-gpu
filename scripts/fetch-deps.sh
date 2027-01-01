@@ -81,6 +81,8 @@ sha256_check "$UML_ANDROID_HELPER_PATCH_SHA256" \
     "$ROOT/patches/uml-android-venus.patch"
 sha256_check "$UML_ANDROID_HOST_VISIBLE_PATCH_SHA256" \
     "$ROOT/patches/uml-android-host-visible.patch"
+sha256_check "$UML_ANDROID_VIRTUAL_SCREEN_PATCH_SHA256" \
+    "$ROOT/patches/uml-android-virtual-screen.patch"
 
 fetch_commit virglrenderer "$VIRGLRENDERER_REPOSITORY" "$VIRGLRENDERER_COMMIT"
 

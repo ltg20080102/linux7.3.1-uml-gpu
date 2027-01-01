@@ -13,7 +13,8 @@ guest's virtio-gpu, with build and device-test tooling for LinuxOnAndroid.
 | Guest Vulkan, host-visible kernel branch | **Verified headless**: `[drm] features: ... +host_visible`, `VIRTGPU_PARAM_HOST_VISIBLE=1`, a Venus physical device (`Virtio-GPU Venus (Adreno (TM) 840)`, API 1.4.295), successful `vkCreateDevice`, compute pipeline, queue submission and a checked readback (`VK_COMPUTE_MISMATCHES=0`). Requires the `um-arm64-host-visible` kernel branch and `UML_GPU_HOST_VISIBLE=1`. |
 | Guest physmem -> host dmabuf | Not used by the host-visible path; the old sealed-memfd/GUEST_VRAM workaround remains blocked and was not pursued. |
 | Host Vulkan | Adreno 840, Vulkan 1.4.295. Has dma-buf, `VK_EXT_queue_family_foreign`, AHB, external-fd/fence/semaphore; lacks `VK_EXT_image_drm_format_modifier` and `VK_EXT_external_memory_host`. |
-| Display / GUI / input | Not implemented or tested. |
+| Display / GUI | **Verified** with the VT=y kernel branch (`um-arm64-gui-display`) and the helper's virtual screen: KMS connector `Virtual-1` connected at 480x800, EDID, `/dev/fb0`, scanout frames; LightDM starts Xorg modesetting and autologins into XFCE. The guest X screenshot and the host scanout frame differ in 2.5% of pixels. See [Display and GUI](#display-and-gui). |
+| Input | **Not implemented**: `VIRTIO_INPUT` is off and the helper has no input path. |
 
 The helper now negotiates:
 
@@ -130,9 +131,9 @@ cd uml-gpu
 ./scripts/build-udmabuf-probe.sh
 ```
 
-`build-android.sh` fetches the pinned sources, applies the three patches (the
-upstream virglrenderer patch, the local Venus helper patch and the local
-host-visible helper patch), configures
+`build-android.sh` fetches the pinned sources, applies the patches (the
+upstream virglrenderer patch and the local Venus, host-visible and virtual-screen
+helper patches), configures
 virglrenderer with:
 
 ```text
@@ -158,6 +159,16 @@ SKIP_FETCH=1 WORK="$PWD/build/host-visible" JOBS=4 ./scripts/build-android.sh
 OUT="$PWD/build/host-visible/artifacts" ./scripts/build-gles-probe.sh
 OUT="$PWD/build/host-visible/artifacts" ./scripts/build-vk-probe.sh
 OUT="$PWD/build/host-visible/artifacts" ./scripts/build-vk-compute-probe.sh
+```
+
+The GUI helper (virtual scanout) is built the same way in its own work
+directory; it adds `UML_GPU_VIRTUAL_SCREEN`/`UML_GPU_SCREEN_DUMP` to the helper:
+
+```sh
+cd uml-gpu
+mkdir -p build/gui
+cp -a build/host-visible/upstream build/host-visible/tools build/host-visible/downloads build/gui/
+SKIP_FETCH=1 WORK="$PWD/build/gui" JOBS=4 ./scripts/build-android.sh
 ```
 
 ### Artifacts
@@ -193,6 +204,20 @@ adds `host_visible_patch` and the runtime variables. Its hashes are:
 `libvirglrenderer.so` and `virgl_render_server` are byte-identical to the
 baseline; only the helper (and the new compute probe) changed.
 
+The GUI build (`build/gui/artifacts/`, virtual screen patch) is:
+
+| Artifact | Size | SHA256 |
+| --- | ---: | --- |
+| `gpu_device` | 36,568 B | `b54f60780b96fff3032278558971acae9b4d2d480d0720d2eb69a9b0b93f410f` |
+| `libvirglrenderer.so` | 4,050,208 B | `5489b7c2cc12520a17884c3b4f6af7432777e63f6d513438bbc716d1a4e91ad6` |
+| `virgl_render_server` | 2,429,624 B | `ef9d8dcd16b4f22706847e454cfc28a7caa69608a2d7cdfbdee0befc699ceb75` |
+
+Two consecutive builds from the pinned upstream with `SKIP_FETCH=1` produced
+the same `gpu_device` hash. The helper manifest adds
+`virtual_screen_patch=patches/uml-android-virtual-screen.patch` (SHA256
+`fd12bed784c7a6a187c2b45b1acf5000ec080728bbbecbd4236d3196fa4b1fba`) and the
+`UML_GPU_VIRTUAL_SCREEN` / `UML_GPU_SCREEN_DUMP` runtime variables.
+
 ## Helper interface and Venus mode
 
 ```text
@@ -202,8 +227,16 @@ gpu_device LIBRARY SOCKET [SCREEN READY]
 - `LIBRARY`: path to `libvirglrenderer.so`.
 - `SOCKET`: vhost-user Unix socket that UML connects to.
 - `SCREEN READY`: optional Android shared-memory screen fd and frame eventfd
-  (upstream app's 5-argument screen mode). Only the 3-argument headless mode
-  was tested; no scanouts, no EDID, `[drm] KMS disabled`, no `/dev/fb0`.
+  (upstream app's 5-argument screen mode). This path is untouched; the ADB
+  tests use the opt-in virtual screen below instead.
+- `UML_GPU_VIRTUAL_SCREEN=1` (3-argument mode): the helper creates and maps its
+  own `UML_VIDEO_SIZE` mailbox (a memfd) and frame eventfd, so scanouts,
+  EDID, `SET_SCANOUT` and `RESOURCE_FLUSH` work without the Android app. The
+  default 3-argument headless behaviour is unchanged when unset.
+- `UML_GPU_SCREEN_DUMP=<path>`: write every changed shown frame as a P6 PPM to
+  `<path>.<slot>` (a 32-slot ring) for frame evidence; also works with the
+  5-argument screen. Works with the unchanged 3-argument headless mode when
+  unset.
 - Without `UML_GPU_VENUS`, the helper preserves the original GLES/VirGL feature
   set (VIRGL, VIRGL2 capsets, legacy fences).
 - With `UML_GPU_VENUS=1`, it enables `VIRGL_RENDERER_VENUS`,
@@ -320,6 +353,51 @@ Final test command and evidence are in
 feature-gap audit are also written in the main workspace's
 `docs/virtio-uml-host-visible.md` (untracked; integration belongs to the lead).
 
+## Display and GUI
+
+The ADB-only display path needs no Android app:
+
+- **Helper virtual screen.** Start the helper with
+  `UML_GPU_VIRTUAL_SCREEN=1` in 3-argument mode. It creates a memfd of
+  `UML_VIDEO_SIZE` (`4096 + 3 * 480*800*4` bytes), maps it as the mailbox and
+  creates the frame eventfd. `GET_CONFIG.num_scanouts` becomes 1 and
+  `GET_EDID`, `SET_SCANOUT` and `RESOURCE_FLUSH` become available;
+  `show()` transfers the shown resource into the mailbox and, with
+  `UML_GPU_SCREEN_DUMP`, writes the frame as PPM. The Android 5-argument
+  `SCREEN READY` path is unchanged.
+- **Kernel VT coexistence.** The `um-arm64-gui-display` branch (based on the
+  host-visible `um-arm64` HEAD) has one commit: with `CONFIG_VT=y` the UML
+  stdio console registers a dynamically allocated major and the `umltty0..15`
+  device names, while the VT keeps tty major 4 and `/dev/tty0..63`. Without
+  `CONFIG_VT` the historical major 4 and `/dev/tty0..15` names are unchanged,
+  so the VT=n host-visible baseline is not affected. The VT=y kernel is built
+  from the page4k + smp + gpu fragments plus
+  `config/um-arm64-gpu-vt.config` (EXPERT, VT, VT_CONSOLE off). The kernel
+  console is still called `tty0` and continues on fd:1.
+- **Guest runtime.** The test rootfs copy is mounted read-only. The session
+  makes `/var/log` a tmpfs (Xorg insists on opening its log there before
+  parsing `-logfile`), starts a system D-Bus, and runs LightDM with a
+  configuration in `/tmp`: autologin the `uml` user into `xfce`, run/state
+  under `/tmp`, system-dir Xauthority, and a session wrapper that moves HOME
+  and the XDG directories to the tmpfs. `startxfce4` therefore finds
+  writable state although the image is read-only. A manual
+  `Xorg :0 -novtswitch -sharevts -ac` + `startxfce4` fallback exists for
+  diagnosis, but `--gui` only passes when the LightDM path itself succeeds.
+- **LightDM fix found by testing.** LightDM's Xorg failed with return 1 before
+  starting: `/var/log/Xorg.0.log` is on the read-only image. Mounting a tmpfs
+  on `/var/log` and passing `xserver-command=X -core -logfile
+  /tmp/lightdm-log/Xorg-ldm.log` fixed it; the logs are pulled back as
+  `lightdm.log`, `lightdm-x0.log` and `Xorg-ldm.log`.
+- **Evidence.** The host helper's PPM ring is converted to `screen.png`; the
+  guest also writes an independent `xfce4-screenshooter` screenshot
+  (`xfce-shot.png`), and the runner compares the two. In the final run the
+  best scanout frame has 2470 colours and differs from the guest screenshot in
+  9423 of 384000 pixels (2.5%): XFCE top panel with clock, desktop icons, a
+  bottom panel/dock and an XFCE PolicyKit Agent window. `xrandr` reports
+  `Virtual-1 connected 480x800`, D-Bus/systemd are not used for session
+  management, and `xfce4-panel`, `xfwm4`, `xfce4-session` and `xfdesktop` are
+  running under LightDM.
+
 ## Device verification
 
 ```sh
@@ -384,6 +462,25 @@ are normal, no panic occurs, and the helper/render server exit cleanly.
 `vk_probe.out/err`, `vulkaninfo.out/err`, `helper.log`, `runner.log`,
 `inputs.txt` and the artifact manifest. The earlier GLES-phase logs are kept
 under `build/device-test-virgl-dfa8fc4/`.
+
+### GUI / display verification
+
+```sh
+cd uml-gpu
+ART="$PWD/build/gui/artifacts" \
+ADB="/mnt/d/bootloaderbreak/极光の粗粮17MAX一键解锁bl/adb.exe" \
+  ./scripts/run-device-virgl-test.sh --gui \
+  --kernel "$PWD/../build/gui-artifacts/linux-bionic" \
+  --dir /data/local/tmp/uml-gpu-gui \
+  --logdir "$PWD/build/device-test-gui-6" --timeout 330
+```
+
+`--gui` implies `--host-visible --virtual-screen`: the helper dumps the scanout
+PPM ring, the guest runs the KMS/Xorg/LightDM/XFCE path and the runner pulls
+`screen.ppm.*`, `screen.png`, `xfce-shot.png`, `Xorg-ldm.log`, `lightdm.log`,
+`xorg.out`, `xfce.out`, `Xorg.log` and the guest `session.log`/`dmesg`.
+The final run was `RESULT=PASS`; it also re-ran the host-visible compute and
+GLES checks in the same boot.
 
 ### Host-visible verification
 
@@ -546,20 +643,24 @@ the VirGL phase; no kernel source was modified.
 
 ### Display, input and remaining Venus work
 
-Headless only; no scanouts, no `/dev/fb0`, no Xorg/LightDM/XFCE. On the
-host-visible kernel branch guest Venus reaches `vkCreateDevice`, a compute
-pipeline, a fenced queue submission and a checked readback. Still untested or
+Scanout, EDID, KMS, `/dev/fb0`, Xorg modesetting and LightDM-autologin-XFCE are
+now verified (see [Display and GUI](#display-and-gui)). On the host-visible
+kernel branch guest Venus reaches `vkCreateDevice`, a compute pipeline, a
+fenced queue submission and a checked readback. Still untested or
 unimplemented:
 
-- guest dma-buf export/import, PRIME and image/modifier paths; the host lacks
-  `VK_EXT_image_drm_format_modifier` and guest Venus does not expose that
-  extension (nor AHB);
+- input (`VIRTIO_INPUT` off, no helper input path); the X session has no
+  keyboard/pointer devices;
+- WSI/`vkcube --wsi display` with a real scanout; dma-buf/PRIME zero-copy
+  presentation; the host lacks `VK_EXT_image_drm_format_modifier` and guest
+  Venus does not expose it (nor AHB);
 - the guest virtio-gpu supports DRM timeline syncobj, but this round only
   explicitly checked a fence, not a timeline semaphore path;
 - host Turnip, AHB emulation, `virgl_renderer_resource_import_blob` and
   UDMABUF-based host memory import were not needed and remain pending;
-- display/scanout/EDID, KMS/VT coexistence, input, WSI and Android app
-  permissions.
+- Android app integration: the 5-argument screen path is untouched but not
+  tested over ADB; app/SELinux permissions, AHardwareBuffer screen creation and
+  a generic vhost-user hostmem backend remain pending.
 
 `UML_GPU_UDMABUF_TEST` is diagnostic only and is not part of the host-visible
 path.

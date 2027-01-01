@@ -29,6 +29,9 @@ UDMABUF_TEST=${UMLGPU_UDMABUF_TEST:-0}
 HOST_VISIBLE=${UMLGPU_HOST_VISIBLE:-0}
 HOST_VISIBLE_MB=${UMLGPU_HOST_VISIBLE_MB:-1024}
 VKCUBE=${UMLGPU_VKCUBE:-}
+VIRTUAL_SCREEN=${UMLGPU_VIRTUAL_SCREEN:-0}
+SCREEN_DUMP=${UMLGPU_SCREEN_DUMP:-}
+GUI=${UMLGPU_GUI:-0}
 
 cd "$DIR" || exit 1
 mkdir -p "$DIR/uml"
@@ -78,6 +81,21 @@ if [ -n "$VKCUBE" ]; then
 else
     vkcube_arg=
 fi
+if [ "$VIRTUAL_SCREEN" = 1 ]; then
+    export UML_GPU_VIRTUAL_SCREEN=1
+    if [ -n "$SCREEN_DUMP" ]; then
+        export UML_GPU_SCREEN_DUMP="$SCREEN_DUMP"
+    else
+        unset UML_GPU_SCREEN_DUMP
+    fi
+else
+    unset UML_GPU_VIRTUAL_SCREEN UML_GPU_SCREEN_DUMP
+fi
+if [ "$GUI" = 1 ]; then
+    gui_arg=uml_gpu_gui=1
+else
+    gui_arg=
+fi
 
 rm -f "$SOCKET" "$SOCKET.new" "$HELPER_LOG" "$BOOT_LOG"
 setsid "$HELPER" "$LIBRARY" "$SOCKET" >"$HELPER_LOG" 2>&1 </dev/null &
@@ -108,7 +126,7 @@ timeout "$TIMEOUT" "$KERNEL" "mem=$MEM" "ncpus=$NCPUS" "seccomp=$SECCOMP" \
     "ubd0=$ROOTFS" root=/dev/ubda ro \
     "neoproot_session=$SESSION" \
     "virtio_uml.device=$SOCKET:16" \
-    $venus_arg $vkcube_arg $EXTRA >"$BOOT_LOG" 2>&1
+    $venus_arg $vkcube_arg $gui_arg $EXTRA >"$BOOT_LOG" 2>&1
 rc=$?
 echo "UML_EXIT=$rc"
 echo "=== console tail ==="

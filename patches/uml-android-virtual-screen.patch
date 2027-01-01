@@ -1,0 +1,128 @@
+--- a/android/gpu_device.c
++++ b/android/gpu_device.c
+@@ -21,6 +21,14 @@
+  * the host allocation directly.  The UML kernel maps that fd into the guest
+  * process through its usual guest-PTE-to-host-mmap translation.  See
+  * patches/uml-android-host-visible.patch and README.md. */
++/*
++ * UML_GPU_VIRTUAL_SCREEN=1 (3-argument mode) makes the helper create its own
++ * UML_VIDEO_SIZE mailbox (a memfd) and frame eventfd, so an ADB-only test has
++ * a scanout without the Android app.  UML_GPU_SCREEN_DUMP=<path> additionally
++ * writes each shown frame as a binary PPM (P6, 480x800) for evidence; it also
++ * works with the 5-argument app screen.  The default 3-argument headless
++ * behaviour is unchanged when neither variable is set.  See
++ * patches/uml-android-virtual-screen.patch and README.md. */
+ #define _GNU_SOURCE
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -38,6 +46,7 @@
+ #include <sys/mman.h>
+ #include <sys/socket.h>
+ #include <sys/un.h>
++#include <sys/syscall.h>
+ #include <unistd.h>
+ #include "uml_mailbox.h"
+ #include "virgl.h"
+@@ -167,6 +176,8 @@
+ static int ready = -1;
+ static uint32_t shown; /* the resource that the guest chose to show */
+ static struct virtio_gpu_rect view;
++static const char *screen_dump; /* PPM path for UML_GPU_SCREEN_DUMP */
++static unsigned long long screen_frames;
+ 
+ static __attribute__((noreturn, format(printf, 1, 2))) void stop(const char *format, ...) {
+     va_list args;
+@@ -668,6 +679,52 @@
+                                               : VIRTIO_GPU_RESP_OK_NODATA;
+ }
+ 
++/* Writes the frame just composed as a binary PPM so an ADB-only run can show
++ * what the scanout contained.  The mailbox format is ARGB (0xffRRGGBB). */
++#define SCREEN_RING 32
++static uint64_t frame_hash;
++
++static void dump_frame(const uint32_t *frame) {
++    char path[4096], numbered[4096];
++    FILE *out;
++    static uint8_t row[UML_WIDTH * 3];
++    uint64_t hash = 1469598103934665603ull;
++    if (!screen_dump) return;
++    for (int i = 0; i < UML_WIDTH * UML_HEIGHT; ++i)
++        hash = (hash ^ frame[i]) * 1099511628211ull;
++    if (hash == frame_hash) return; /* only dump frames that changed */
++    if (snprintf(path, sizeof(path), "%s.tmp", screen_dump) >= (int)sizeof(path) ||
++        snprintf(numbered, sizeof(numbered), "%s.%02u", screen_dump,
++                 (unsigned)(screen_frames % SCREEN_RING)) >= (int)sizeof(numbered)) {
++        printf("SCREEN_DUMP_FAILED=path-too-long\n");
++        return;
++    }
++    out = fopen(path, "wb");
++    if (!out) {
++        printf("SCREEN_DUMP_FAILED=%s errno=%d\n", path, errno);
++        return;
++    }
++    fprintf(out, "P6\n%d %d\n255\n", UML_WIDTH, UML_HEIGHT);
++    for (int y = 0; y < UML_HEIGHT; ++y) {
++        for (int x = 0; x < UML_WIDTH; ++x) {
++            uint32_t p = frame[y * UML_WIDTH + x];
++            row[x * 3 + 0] = (uint8_t)(p >> 16);
++            row[x * 3 + 1] = (uint8_t)(p >> 8);
++            row[x * 3 + 2] = (uint8_t)p;
++        }
++        fwrite(row, 1, sizeof(row), out);
++    }
++    /* Keep a ring of recent distinct frames: the last one may be black after
++     * the session exits.  The ring slot is reused round-robin. */
++    if (fclose(out) || rename(path, numbered)) {
++        printf("SCREEN_DUMP_FAILED=%s errno=%d\n", numbered, errno);
++        unlink(path);
++        return;
++    }
++    frame_hash = hash;
++    screen_frames++;
++}
++
+ /* Copies the shown picture to the app's back frame and hands that over, like uml_display.c. */
+ static uint32_t show(void) {
+     static uint32_t picture[UML_WIDTH * UML_HEIGHT];
+@@ -693,6 +750,7 @@
+     }
+     unsigned old = __atomic_exchange_n(&box->middle, back | UML_DIRTY, __ATOMIC_ACQ_REL);
+     back = (old & ~UML_DIRTY) < 3 ? old & ~UML_DIRTY : UML_BACK;
++    dump_frame(frame);
+     if (!(old & UML_DIRTY)) while (eventfd_write(ready, 1) && errno == EINTR) {}
+     return VIRTIO_GPU_RESP_OK_NODATA;
+ }
+@@ -1193,7 +1251,25 @@
+         screen = mmap(NULL, UML_VIDEO_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, atoi(argv[3]), 0);
+         if (screen == MAP_FAILED) stop("cannot open the screen: %s", strerror(errno));
+         ready = atoi(argv[4]);
++    } else {
++        const char *virtual_screen = getenv("UML_GPU_VIRTUAL_SCREEN");
++        if (virtual_screen && *virtual_screen && strcmp(virtual_screen, "0") != 0) {
++            int fd = (int)syscall(__NR_memfd_create, "uml-screen", 0);
++            if (fd < 0) stop("cannot create the virtual screen memfd: %s", strerror(errno));
++            if (ftruncate(fd, UML_VIDEO_SIZE) ||
++                (screen = mmap(NULL, UML_VIDEO_SIZE, PROT_READ | PROT_WRITE,
++                               MAP_SHARED, fd, 0)) == MAP_FAILED)
++                stop("cannot allocate the virtual screen: %s", strerror(errno));
++            close(fd);
++            ready = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
++            if (ready < 0) stop("cannot create the screen eventfd: %s", strerror(errno));
++            printf("Virtual screen enabled: %dx%d mailbox\n", UML_WIDTH, UML_HEIGHT);
++        }
+     }
++    screen_dump = getenv("UML_GPU_SCREEN_DUMP");
++    if (screen_dump && !*screen_dump) screen_dump = NULL;
++    if (screen_dump)
++        printf("Screen dump enabled: %s\n", screen_dump);
+     signal(SIGPIPE, SIG_IGN);  /* UML may exit while a command is running. */
+     const char *venus = getenv("UML_GPU_VENUS");
+     venus_mode = venus && *venus && strcmp(venus, "0") != 0;
+@@ -1285,5 +1361,6 @@
+         if (events[0].revents && !control(socket)) break;
+     }
+     virgl.cleanup(NULL);
++    if (screen_dump) printf("SCREEN_DUMP_FRAMES=%llu\n", screen_frames);
+     return virgl_errors != 0;
+ }
