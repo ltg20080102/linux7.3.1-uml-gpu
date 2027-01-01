@@ -161,6 +161,33 @@ if [ "$vkcube" = 1 ]; then
         export VK_DRIVER_FILES=$VK_ICD_FILENAMES
         export XDG_RUNTIME_DIR=/tmp
         export XDG_CACHE_HOME=/tmp/.cache
+        # Xvfb is not installed in the rootfs; the runner can push a matching
+        # Ubuntu xvfb binary into the hostfs session directory.  It uses the
+        # rootfs's already-installed xserver-xorg-core modules and needs no
+        # VT or DRM display.  Only xcb/xlib need an X display.
+        xvfb=0
+        if [ -f "$OUT/Xvfb" ] &&
+            { [ "$vkcube_wsi" = "xcb" ] || [ "$vkcube_wsi" = "xlib" ]; }; then
+            cp "$OUT/Xvfb" /tmp/Xvfb
+            chmod 755 /tmp/Xvfb
+            mkdir -p /tmp/.X11-unix 2>/dev/null
+            chmod 1777 /tmp/.X11-unix 2>/dev/null
+            /tmp/Xvfb :99 -screen 0 1024x768x24 -ac -nolisten tcp \
+                >"$OUT/xvfb.out" 2>&1 &
+            xvfb_pid=$!
+            xvfb=1
+            i=0
+            while [ ! -S /tmp/.X11-unix/X99 ] && [ "$i" -lt 50 ]; do
+                sleep 0.1
+                i=$((i + 1))
+            done
+            if [ -S /tmp/.X11-unix/X99 ]; then
+                export DISPLAY=:99
+                echo "XVFB_READY=1"
+            else
+                echo "XVFB_READY=0"
+            fi
+        fi
         timeout 30 /usr/bin/vkcube --wsi "$vkcube_wsi" --c 10 --suppress_popups \
             >"$OUT/vkcube.out" 2>"$OUT/vkcube.err"
         rc=$?
@@ -169,6 +196,12 @@ if [ "$vkcube" = 1 ]; then
         cat "$OUT/vkcube.out"
         echo "--- vkcube stderr"
         cat "$OUT/vkcube.err"
+        if [ "$xvfb" = 1 ]; then
+            kill "$xvfb_pid" 2>/dev/null || true
+            wait "$xvfb_pid" 2>/dev/null || true
+            echo "--- xvfb output"
+            cat "$OUT/xvfb.out"
+        fi
     else
         echo "VKCUBE_MISSING=1"
     fi

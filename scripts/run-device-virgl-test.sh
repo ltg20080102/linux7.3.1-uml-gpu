@@ -20,6 +20,8 @@
 #                    defaults to --wsi display (VK_KHR_display).  The rootfs
 #                    must already ship vulkan-tools; nothing is installed.
 #   --vkcube-wsi WSI  vkcube --wsi value (display, wayland, xcb, xlib).
+#   --xvfb BIN       push a local Xvfb binary into the guest session directory;
+#                    for --vkcube-wsi xcb/xlib the guest starts it on :99.
 #   --keep-bound     skip the guest unbind shutdown workaround (panic test).
 #
 # The device rootfs image is a test copy (default /data/local/tmp/armbian.ext4).
@@ -41,6 +43,7 @@ UDMABUF_TEST=0
 HOST_VISIBLE=0
 HOST_VISIBLE_MB=${HOST_VISIBLE_MB:-1024}
 VKCUBE_WSI=
+XVFB_BIN=
 
 die() { echo "run-device-virgl-test: $*" >&2; exit 1; }
 
@@ -64,6 +67,7 @@ while [ $# -gt 0 ]; do
         --udmabuf-test) UDMABUF_TEST=1; shift ;;
         --vkcube) VKCUBE_WSI=${VKCUBE_WSI:-display}; shift ;;
         --vkcube-wsi) VKCUBE_WSI=${2:?}; shift 2 ;;
+        --xvfb) XVFB_BIN=${2:?}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown argument: $1 (try --help)" ;;
     esac
@@ -85,6 +89,9 @@ if [ "$VENUS" = 1 ]; then
 fi
 if [ "$HOST_VISIBLE" = 1 ]; then
     extra_artifacts+=("$ART/vk_compute_probe")
+fi
+if [ -n "$XVFB_BIN" ]; then
+    [ -f "$XVFB_BIN" ] || die "missing Xvfb binary: $XVFB_BIN"
 fi
 for file in "$ART/gpu_device" "$ART/libvirglrenderer.so" "$ART/gles_probe" \
     "$KERNEL" "${extra_artifacts[@]}"; do
@@ -141,6 +148,9 @@ push_verified "$ART/libvirglrenderer.so" "$DEVICE_DIR/virgl-test/libvirglrendere
 push_verified "$ART/gles_probe" "$DEVICE_DIR/session/gles_probe" 755
 push_verified "$ROOT/scripts/device/session-init.sh" "$DEVICE_DIR/session/init.sh" 755
 push_verified "$ROOT/scripts/device/run-gpu.sh" "$DEVICE_DIR/run-gpu.sh" 755
+if [ -n "$XVFB_BIN" ]; then
+    push_verified "$XVFB_BIN" "$DEVICE_DIR/session/Xvfb" 755
+fi
 if [ "$VENUS" = 1 ]; then
     push_verified "$ART/vk_probe" "$DEVICE_DIR/session/vk_probe" 755
     push_verified "$ART/virgl_render_server" \
@@ -158,6 +168,7 @@ adb shell "rm -f '$DEVICE_DIR/session/session.log' '$DEVICE_DIR/session/gles.out
     '$DEVICE_DIR/session/vk_compute_probe.out' '$DEVICE_DIR/session/vk_compute_probe.err' \
     '$DEVICE_DIR/session/vkcube.out' '$DEVICE_DIR/session/vkcube.err' \
     '$DEVICE_DIR/session/vkcube-help.out' \
+    '$DEVICE_DIR/session/xvfb.out' \
     '$DEVICE_DIR/boot-gpu.out' '$DEVICE_DIR/virgl-test/helper.log'" >/dev/null
 
 extra_env="UMLGPU_VENUS='$VENUS'"
@@ -207,6 +218,7 @@ pull_file "$DEVICE_DIR/session/vk_compute_probe.err" "$LOGDIR/vk_compute_probe.e
 pull_file "$DEVICE_DIR/session/vkcube.out" "$LOGDIR/vkcube.out"
 pull_file "$DEVICE_DIR/session/vkcube.err" "$LOGDIR/vkcube.err"
 pull_file "$DEVICE_DIR/session/vkcube-help.out" "$LOGDIR/vkcube-help.out"
+pull_file "$DEVICE_DIR/session/xvfb.out" "$LOGDIR/xvfb.out"
 
 failures=0
 pass() { echo "PASS: $*"; }
@@ -363,6 +375,10 @@ if [ -n "$VKCUBE_WSI" ]; then
         pass "guest vkcube (--wsi $VKCUBE_WSI) exited 0"
     else
         fail "guest vkcube (--wsi $VKCUBE_WSI) did not exit 0"
+    fi
+    if [ -n "$XVFB_BIN" ] &&
+        { [ "$VKCUBE_WSI" = "xcb" ] || [ "$VKCUBE_WSI" = "xlib" ]; }; then
+        need "$LOGDIR/session.log" "XVFB_READY=1" "guest Xvfb started"
     fi
 fi
 
