@@ -89,6 +89,8 @@ scripts/
   build-vk-compute-probe.sh     cross-compile guest Vulkan compute probe
   build-host-vulkan-probe.sh    NDK host Vulkan extension probe
   build-udmabuf-probe.sh        NDK host UDMABUF positive control
+  build-host-caps-probe.sh      NDK host EGL/Vulkan/AHB/dma-buf runtime probe
+  build-prime-probe.sh          cross-compile guest DRM/PRIME/syncobj probe
   run-device-virgl-test.sh      ADB device test; --venus for the Venus path
   device/
     run-gpu.sh                  device helper + UML launcher (Venus mode aware)
@@ -97,6 +99,7 @@ guest/
   gles_probe.c                  surfaceless EGL/GLES2 pixel-readback probe
   vk_probe.c                    guest Vulkan instance/device probe
   vk_compute_probe.c            guest Vulkan compute + blob-map readback probe
+  prime_probe.c                 guest DRM/PRIME/syncobj probe
   compute_simple.comp           compute shader source
   vk_compute_probe.spv.inc      embedded SPIR-V generated from the shader
 patches/
@@ -106,6 +109,7 @@ patches/
 host/
   vulkan_probe.c                host Adreno extension enumeration
   udmabuf_probe.c               host sealed-memfd UDMABUF positive control
+  caps_probe.c                  host EGL/Vulkan/AHB/dma-buf runtime probe
 THIRD_PARTY_LICENSES.md
 LICENSE
 ```
@@ -129,6 +133,8 @@ cd uml-gpu
 ./scripts/build-vk-compute-probe.sh
 ./scripts/build-host-vulkan-probe.sh
 ./scripts/build-udmabuf-probe.sh
+./scripts/build-host-caps-probe.sh
+./scripts/build-prime-probe.sh
 ```
 
 `build-android.sh` fetches the pinned sources, applies the patches (the
@@ -481,6 +487,31 @@ PPM ring, the guest runs the KMS/Xorg/LightDM/XFCE path and the runner pulls
 `xorg.out`, `xfce.out`, `Xorg.log` and the guest `session.log`/`dmesg`.
 The final run was `RESULT=PASS`; it also re-ran the host-visible compute and
 GLES checks in the same boot.
+
+### P0 dma-buf/AHB probes (opt-in)
+
+The P0 results and exact evidence are in
+[`docs/p0-dmabuf-probe-results.md`](../docs/p0-dmabuf-probe-results.md).
+
+```sh
+cd uml-gpu
+./scripts/build-host-caps-probe.sh   # build/p0-host-probe/caps_probe
+./scripts/build-prime-probe.sh       # build/p0-probes/prime_probe
+
+# Combined run: --prime-probe adds the guest DRM/PRIME/syncobj probe and
+# --gui-vkcube runs vkcube --wsi xcb inside the real Xorg/XFCE session as uml.
+ART="$PWD/build/gui/artifacts" \
+ADB="/mnt/d/bootloaderbreak/极光の粗粮17MAX一键解锁bl/adb.exe" \
+  ./scripts/run-device-virgl-test.sh --gui --prime-probe --gui-vkcube \
+  --kernel "$PWD/../build/gui-artifacts/linux-bionic" \
+  --dir /data/local/tmp/uml-gpu-gui-p0 \
+  --logdir "$PWD/build/device-test-p0" --timeout 420
+```
+
+Both options are off by default and add checks only when enabled. The
+`--gui-vkcube` test uses test-only udev-equivalent `/dev/dri` permissions
+(`card0` group video, `renderD128` group render, mode 660) because the
+`/um-init` test session has no udev; the rootfs is read-only and unchanged.
 
 ### Host-visible verification
 

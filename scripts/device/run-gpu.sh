@@ -32,6 +32,8 @@ VKCUBE=${UMLGPU_VKCUBE:-}
 VIRTUAL_SCREEN=${UMLGPU_VIRTUAL_SCREEN:-0}
 SCREEN_DUMP=${UMLGPU_SCREEN_DUMP:-}
 GUI=${UMLGPU_GUI:-0}
+PRIME_PROBE=${UMLGPU_PRIME_PROBE:-0}
+GUI_VKCUBE=${UMLGPU_GUI_VKCUBE:-}
 
 cd "$DIR" || exit 1
 mkdir -p "$DIR/uml"
@@ -39,6 +41,7 @@ chmod 755 "$HELPER" "$KERNEL" "$SESSION/init.sh" "$SESSION/gles_probe" \
     "$DIR/run-gpu.sh" 2>/dev/null
 chmod 755 "$RENDER_SERVER" 2>/dev/null
 chmod 755 "$SESSION/vk_compute_probe" 2>/dev/null
+chmod 755 "$SESSION/prime_probe" 2>/dev/null
 chmod 644 "$LIBRARY" 2>/dev/null
 
 # Reap a helper left by an earlier run of this test.
@@ -96,6 +99,16 @@ if [ "$GUI" = 1 ]; then
 else
     gui_arg=
 fi
+if [ "$PRIME_PROBE" = 1 ]; then
+    prime_arg=uml_gpu_prime_probe=1
+else
+    prime_arg=
+fi
+if [ -n "$GUI_VKCUBE" ]; then
+    gui_vkcube_arg="uml_gpu_gui_vkcube=$GUI_VKCUBE"
+else
+    gui_vkcube_arg=
+fi
 
 rm -f "$SOCKET" "$SOCKET.new" "$HELPER_LOG" "$BOOT_LOG"
 setsid "$HELPER" "$LIBRARY" "$SOCKET" >"$HELPER_LOG" 2>&1 </dev/null &
@@ -126,7 +139,8 @@ timeout "$TIMEOUT" "$KERNEL" "mem=$MEM" "ncpus=$NCPUS" "seccomp=$SECCOMP" \
     "ubd0=$ROOTFS" root=/dev/ubda ro \
     "neoproot_session=$SESSION" \
     "virtio_uml.device=$SOCKET:16" \
-    $venus_arg $vkcube_arg $gui_arg $EXTRA >"$BOOT_LOG" 2>&1
+    $venus_arg $vkcube_arg $gui_arg $prime_arg $gui_vkcube_arg $EXTRA \
+    >"$BOOT_LOG" 2>&1
 rc=$?
 echo "UML_EXIT=$rc"
 echo "=== console tail ==="

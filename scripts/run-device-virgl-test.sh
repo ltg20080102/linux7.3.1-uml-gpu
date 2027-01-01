@@ -29,6 +29,15 @@
 #   --gui            run the KMS/Xorg/LightDM/XFCE path in the guest session
 #                    (needs --host-visible --virtual-screen and a VT=y kernel).
 #                    The host helper dumps the scanout frame as a PPM.
+#   --prime-probe    push and run the guest DRM/PRIME/syncobj probe
+#                    (default binary: build/p0-probes/prime_probe).  The
+#                    probe result is diagnostic and does not change the
+#                    existing checks.
+#   --prime-probe-bin PATH  guest prime_probe binary to push.
+#   --gui-vkcube     run vkcube --wsi xcb inside the real Xorg/XFCE session
+#                    (implies --gui).  The default WSI is xcb.
+#   --gui-vkcube-wsi WSI  real-Xorg vkcube WSI (xcb, xlib, ...); implies
+#                    --gui and --gui-vkcube.
 #   --keep-bound     skip the guest unbind shutdown workaround (panic test).
 #
 # The device rootfs image is a test copy (default /data/local/tmp/armbian.ext4).
@@ -54,6 +63,10 @@ XVFB_BIN=
 VIRTUAL_SCREEN=0
 SCREEN_DUMP=
 GUI=0
+PRIME_PROBE=0
+PRIME_PROBE_BIN=${PRIME_PROBE_BIN:-$ROOT/build/p0-probes/prime_probe}
+GUI_VKCUBE=0
+GUI_VKCUBE_WSI=
 
 die() { echo "run-device-virgl-test: $*" >&2; exit 1; }
 
@@ -81,12 +94,20 @@ while [ $# -gt 0 ]; do
         --virtual-screen) VIRTUAL_SCREEN=1; shift ;;
         --screen-dump) SCREEN_DUMP=${2:?}; shift 2 ;;
         --gui) GUI=1; shift ;;
+        --prime-probe) PRIME_PROBE=1; shift ;;
+        --prime-probe-bin) PRIME_PROBE_BIN=${2:?}; shift 2 ;;
+        --gui-vkcube) GUI_VKCUBE=1; GUI_VKCUBE_WSI=${GUI_VKCUBE_WSI:-xcb}; shift ;;
+        --gui-vkcube-wsi) GUI_VKCUBE=1; GUI_VKCUBE_WSI=${2:?}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown argument: $1 (try --help)" ;;
     esac
 done
 if [ "$HOST_VISIBLE" = 1 ]; then
     VENUS=1
+fi
+if [ "$GUI_VKCUBE" = 1 ]; then
+    [ -n "$GUI_VKCUBE_WSI" ] || GUI_VKCUBE_WSI=xcb
+    GUI=1
 fi
 if [ "$GUI" = 1 ]; then
     HOST_VISIBLE=1
@@ -111,6 +132,10 @@ if [ "$HOST_VISIBLE" = 1 ]; then
 fi
 if [ -n "$XVFB_BIN" ]; then
     [ -f "$XVFB_BIN" ] || die "missing Xvfb binary: $XVFB_BIN"
+fi
+if [ "$PRIME_PROBE" = 1 ]; then
+    [ -f "$PRIME_PROBE_BIN" ] ||
+        die "missing prime probe binary: $PRIME_PROBE_BIN (run scripts/build-prime-probe.sh)"
 fi
 for file in "$ART/gpu_device" "$ART/libvirglrenderer.so" "$ART/gles_probe" \
     "$KERNEL" "${extra_artifacts[@]}"; do
@@ -139,6 +164,7 @@ rm -f "$LOGDIR"/*.log "$LOGDIR"/*.txt "$LOGDIR"/*.out
     [ -f "$ART/vk_probe" ] && sha256sum "$ART/vk_probe"
     [ -f "$ART/virgl_render_server" ] && sha256sum "$ART/virgl_render_server"
     [ -f "$ART/vk_compute_probe" ] && sha256sum "$ART/vk_compute_probe"
+    if [ "$PRIME_PROBE" = 1 ]; then sha256sum "$PRIME_PROBE_BIN"; fi
 } > "$LOGDIR/inputs.txt"
 [ -f "$ART/MANIFEST.txt" ] && cp "$ART/MANIFEST.txt" "$LOGDIR/artifacts-MANIFEST.txt"
 adb shell 'getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk' \
@@ -179,6 +205,9 @@ if [ "$HOST_VISIBLE" = 1 ]; then
     push_verified "$ART/vk_compute_probe" \
         "$DEVICE_DIR/session/vk_compute_probe" 755
 fi
+if [ "$PRIME_PROBE" = 1 ]; then
+    push_verified "$PRIME_PROBE_BIN" "$DEVICE_DIR/session/prime_probe" 755
+fi
 
 adb shell "rm -f '$DEVICE_DIR/session/session.log' '$DEVICE_DIR/session/gles.out' \
     '$DEVICE_DIR/session/dmesg.txt' '$DEVICE_DIR/session/dmesg-key.txt' \
@@ -187,6 +216,8 @@ adb shell "rm -f '$DEVICE_DIR/session/session.log' '$DEVICE_DIR/session/gles.out
     '$DEVICE_DIR/session/vk_compute_probe.out' '$DEVICE_DIR/session/vk_compute_probe.err' \
     '$DEVICE_DIR/session/vkcube.out' '$DEVICE_DIR/session/vkcube.err' \
     '$DEVICE_DIR/session/vkcube-help.out' \
+    '$DEVICE_DIR/session/prime_probe.out' '$DEVICE_DIR/session/prime_probe.err' \
+    '$DEVICE_DIR/session/gui-vkcube.out' '$DEVICE_DIR/session/gui-vkcube.err' \
     '$DEVICE_DIR/session/xvfb.out' \
     '$DEVICE_DIR/session/Xorg.log' '$DEVICE_DIR/session/xorg.out' \
     '$DEVICE_DIR/session/xfce.out' '$DEVICE_DIR/session/lightdm.log' \
@@ -221,6 +252,12 @@ if [ -n "$SCREEN_DUMP" ]; then
 fi
 if [ "$GUI" = 1 ]; then
     extra_env="$extra_env UMLGPU_GUI='1'"
+fi
+if [ "$PRIME_PROBE" = 1 ]; then
+    extra_env="$extra_env UMLGPU_PRIME_PROBE='1'"
+fi
+if [ "$GUI_VKCUBE" = 1 ]; then
+    extra_env="$extra_env UMLGPU_GUI_VKCUBE='$GUI_VKCUBE_WSI'"
 fi
 
 echo "=== device run ==="
@@ -261,6 +298,10 @@ pull_file "$DEVICE_DIR/session/vk_compute_probe.err" "$LOGDIR/vk_compute_probe.e
 pull_file "$DEVICE_DIR/session/vkcube.out" "$LOGDIR/vkcube.out"
 pull_file "$DEVICE_DIR/session/vkcube.err" "$LOGDIR/vkcube.err"
 pull_file "$DEVICE_DIR/session/vkcube-help.out" "$LOGDIR/vkcube-help.out"
+pull_file "$DEVICE_DIR/session/prime_probe.out" "$LOGDIR/prime_probe.out"
+pull_file "$DEVICE_DIR/session/prime_probe.err" "$LOGDIR/prime_probe.err"
+pull_file "$DEVICE_DIR/session/gui-vkcube.out" "$LOGDIR/gui-vkcube.out"
+pull_file "$DEVICE_DIR/session/gui-vkcube.err" "$LOGDIR/gui-vkcube.err"
 pull_file "$DEVICE_DIR/session/xvfb.out" "$LOGDIR/xvfb.out"
 pull_file "$DEVICE_DIR/session/Xorg.log" "$LOGDIR/Xorg.log"
 pull_file "$DEVICE_DIR/session/xorg.out" "$LOGDIR/xorg.out"
@@ -499,6 +540,32 @@ if [ -n "$VKCUBE_WSI" ]; then
     if [ -n "$XVFB_BIN" ] &&
         { [ "$VKCUBE_WSI" = "xcb" ] || [ "$VKCUBE_WSI" = "xlib" ]; }; then
         need "$LOGDIR/session.log" "XVFB_READY=1" "guest Xvfb started"
+    fi
+fi
+
+if [ "$PRIME_PROBE" = 1 ]; then
+    need "$LOGDIR/session.log" "PRIME_PROBE_GUEST_WANTED=1" \
+        "guest session ran the PRIME probe"
+    need "$LOGDIR/prime_probe.out" "PRIME_PROBE_BEGIN=1" \
+        "guest PRIME probe started"
+    need "$LOGDIR/prime_probe.out" "PRIME_PROBE_END=1" \
+        "guest PRIME probe completed"
+    if grep -q '^PRIME_PROBE_RC=' "$LOGDIR/session.log"; then
+        pass "guest PRIME probe returned a status ($(grep '^PRIME_PROBE_RC=' "$LOGDIR/session.log" | tail -1))"
+    else
+        fail "guest PRIME probe did not report PRIME_PROBE_RC"
+    fi
+fi
+
+if [ "$GUI_VKCUBE" = 1 ]; then
+    need "$LOGDIR/session.log" "GUI_VKCUBE_GUEST_WANTED=1" \
+        "guest session ran real-Xorg vkcube"
+    need "$LOGDIR/session.log" "GUI_VKCUBE_WSI=$GUI_VKCUBE_WSI" \
+        "guest real-Xorg vkcube selected --wsi $GUI_VKCUBE_WSI"
+    if grep -q '^GUI_VKCUBE_RC=' "$LOGDIR/session.log"; then
+        pass "real-Xorg vkcube attempt completed ($(grep '^GUI_VKCUBE_RC=' "$LOGDIR/session.log" | tail -1))"
+    else
+        fail "real-Xorg vkcube did not run (no GUI_VKCUBE_RC)"
     fi
 fi
 

@@ -135,6 +135,36 @@ else
     echo "VENUS_GUEST_TEST=skipped"
 fi
 
+# Optional guest DRM/PRIME/syncobj probe.  Enabled with the kernel argument
+# uml_gpu_prime_probe=1; the runner only adds it for --prime-probe.  This is
+# diagnostic: unsupported DRM operations are reported, not treated as a
+# failure of the existing GUI path.
+prime=0
+for arg in $(cat /proc/cmdline); do
+    [ "$arg" = "uml_gpu_prime_probe=1" ] && prime=1
+done
+echo "PRIME_PROBE_GUEST_WANTED=$prime"
+if [ "$prime" = 1 ]; then
+    if [ -f "$OUT/prime_probe" ]; then
+        cp "$OUT/prime_probe" /tmp/prime_probe
+        chmod 755 /tmp/prime_probe
+        /tmp/prime_probe >"$OUT/prime_probe.out" 2>"$OUT/prime_probe.err"
+        rc=$?
+        echo "PRIME_PROBE_RC=$rc"
+        if grep -q '^PRIME_PROBE_BEGIN=1$' "$OUT/prime_probe.out"; then
+            echo "PRIME_PROBE_RUN=1"
+        else
+            echo "PRIME_PROBE_RUN=0"
+        fi
+        echo "--- prime_probe stdout"
+        cat "$OUT/prime_probe.out"
+        echo "--- prime_probe stderr"
+        cat "$OUT/prime_probe.err"
+    else
+        echo "PRIME_PROBE_MISSING=1"
+    fi
+fi
+
 # Optional vkcube present-path test.  The rootfs already ships vulkan-tools;
 # this never installs anything.  The WSI is selected on the kernel command
 # line (uml_gpu_vkcube=<wayland|xcb|xlib|display>) because vkcube only links
@@ -217,10 +247,19 @@ fi
 # pulled by the host runner.  Nothing is installed and the rootfs stays
 # read-only: all writable state lives in the tmpfs /tmp.
 gui=0
+gui_vkcube=0
+gui_vkcube_wsi=
 for arg in $(cat /proc/cmdline); do
     [ "$arg" = "uml_gpu_gui=1" ] && gui=1
+    case "$arg" in
+        uml_gpu_gui_vkcube=*)
+            gui_vkcube=1
+            gui_vkcube_wsi=${arg#uml_gpu_gui_vkcube=}
+            ;;
+    esac
 done
 echo "GUI_GUEST_WANTED=$gui"
+echo "GUI_VKCUBE_GUEST_WANTED=$gui_vkcube"
 wait_proc() {
     want=$1
     for p in /proc/[0-9]*; do
@@ -432,6 +471,55 @@ LDS
         cp /tmp/lightdm-log/lightdm.log "$OUT/lightdm-log.txt" 2>/dev/null || true
         echo "--- session processes"
         ps -ef 2>/dev/null | grep -E 'Xorg|xfce|lightdm|dbus' | grep -v grep | head -30
+        # Real Xorg/XFCE vkcube WSI test.  This deliberately runs inside the
+        # LightDM/Xorg session as the uml user; it is not the Xvfb/headless
+        # vkcube path above.  A non-zero rc is a diagnostic result (for
+        # example DRI3 or modifier negotiation), not an existing GUI check.
+        if [ "$gui_vkcube" = 1 ]; then
+            echo "GUI_VKCUBE_WSI=$gui_vkcube_wsi"
+            if [ -x /usr/bin/vkcube ]; then
+                echo "GUI_VKCUBE_ID_UML=$(runuser -u uml -- id 2>&1 | tr '\n' ' ')"
+                echo "--- DRM node permissions before real-Xorg vkcube"
+                ls -l /dev/dri/card0 /dev/dri/renderD128 2>&1
+                # This harness boots with /um-init and no udev, so the kernel
+                # creates /dev/dri/* as root:root 0600.  The rootfs udev rules
+                # would give card0 group video and renderD128 group render
+                # (mode 0660).  Emulate that for the test only so the uml user
+                # can reach the Vulkan/WSI path; nothing on the rootfs changes.
+                if runuser -u uml -- sh -c 'exec 3<>/dev/dri/renderD128' 2>/dev/null; then
+                    echo "GUI_VKCUBE_DRM_ACCESS_BEFORE=ok"
+                else
+                    echo "GUI_VKCUBE_DRM_ACCESS_BEFORE=denied"
+                    chgrp video /dev/dri/card0 2>/dev/null || true
+                    chmod 660 /dev/dri/card0 2>/dev/null || true
+                    chgrp render /dev/dri/renderD128 2>/dev/null || true
+                    chmod 660 /dev/dri/renderD128 2>/dev/null || true
+                    echo "GUI_VKCUBE_DRM_ACCESS_TEST_FIX=1"
+                    if runuser -u uml -- sh -c 'exec 3<>/dev/dri/renderD128' 2>/dev/null; then
+                        echo "GUI_VKCUBE_DRM_ACCESS_AFTER=ok"
+                    else
+                        echo "GUI_VKCUBE_DRM_ACCESS_AFTER=denied"
+                    fi
+                fi
+                echo "--- DRM node permissions after real-Xorg vkcube fix"
+                ls -l /dev/dri/card0 /dev/dri/renderD128 2>&1
+                runuser -u uml -- env $user_env \
+                    VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/virtio_icd.json \
+                    VK_DRIVER_FILES=/usr/share/vulkan/icd.d/virtio_icd.json \
+                    timeout 30 /usr/bin/vkcube --wsi "$gui_vkcube_wsi" \
+                    --c 10 --suppress_popups \
+                    >"$OUT/gui-vkcube.out" 2>"$OUT/gui-vkcube.err"
+                rc=$?
+                echo "GUI_VKCUBE_RUN=1"
+                echo "GUI_VKCUBE_RC=$rc"
+                echo "--- real Xorg vkcube stdout"
+                cat "$OUT/gui-vkcube.out"
+                echo "--- real Xorg vkcube stderr"
+                cat "$OUT/gui-vkcube.err"
+            else
+                echo "GUI_VKCUBE_MISSING=1"
+            fi
+        fi
         # Stop the session and the X server cleanly.
         pkill -TERM -x xfce4-session 2>/dev/null || true
         pkill -TERM -x xfwm4 2>/dev/null || true
