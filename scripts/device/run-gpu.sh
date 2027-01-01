@@ -1,0 +1,100 @@
+#!/system/bin/sh
+# SPDX-License-Identifier: MIT
+#
+# Device-side VirGL runner.  Starts the headless virglrenderer helper, waits
+# for its vhost-user socket, boots one UML guest with virtio-gpu, and collects
+# the helper and guest logs.  It runs as the current ADB UID; our tests used
+# root, but the helper itself also starts as uid 2000.
+set -u
+
+DIR=${UMLGPU_DIR:-/data/local/tmp/uml-gpu}
+KERNEL=${UMLGPU_KERNEL:-$DIR/linux-bionic}
+ROOTFS=${UMLGPU_ROOTFS:-/data/local/tmp/armbian.ext4}
+SESSION=${UMLGPU_SESSION:-$DIR/session}
+HELPER=${UMLGPU_HELPER:-$DIR/virgl-test/gpu_device}
+LIBRARY=${UMLGPU_LIBRARY:-$DIR/virgl-test/libvirglrenderer.so}
+SOCKET=${UMLGPU_SOCKET:-$DIR/virgl-test/gpu.sock}
+HELPER_LOG=${UMLGPU_HELPER_LOG:-$DIR/virgl-test/helper.log}
+PIDFILE=${UMLGPU_PIDFILE:-$DIR/virgl-test/helper.pid}
+BOOT_LOG=${UMLGPU_BOOT_LOG:-$DIR/boot-gpu.out}
+TIMEOUT=${UMLGPU_TIMEOUT:-200}
+MEM=${UMLGPU_MEM:-512M}
+NCPUS=${UMLGPU_NCPUS:-4}
+SECCOMP=${UMLGPU_SECCOMP:-on}
+EXTRA=${UMLGPU_EXTRA_ARGS:-}
+
+cd "$DIR" || exit 1
+mkdir -p "$DIR/uml"
+chmod 755 "$HELPER" "$KERNEL" "$SESSION/init.sh" "$SESSION/gles_probe" \
+    "$DIR/run-gpu.sh" 2>/dev/null
+chmod 644 "$LIBRARY" 2>/dev/null
+
+# Reap a helper left by an earlier run of this test.
+if [ -f "$PIDFILE" ]; then
+    old=$(cat "$PIDFILE" 2>/dev/null)
+    [ -n "$old" ] && kill "$old" 2>/dev/null
+    rm -f "$PIDFILE"
+fi
+for p in /proc/[0-9]*; do
+    cmd=$(tr '\0' ' ' <"$p/cmdline" 2>/dev/null) || continue
+    case "$cmd" in
+        *"$SOCKET"*) kill "${p##*/}" 2>/dev/null || true ;;
+    esac
+done
+sleep 1
+
+rm -f "$SOCKET" "$SOCKET.new" "$HELPER_LOG" "$BOOT_LOG"
+setsid "$HELPER" "$LIBRARY" "$SOCKET" >"$HELPER_LOG" 2>&1 </dev/null &
+helper=$!
+echo "$helper" >"$PIDFILE"
+echo "HELPER_PID=$helper"
+
+i=0
+while [ ! -S "$SOCKET" ] && [ "$i" -lt 200 ]; do
+    sleep 0.1
+    i=$((i + 1))
+done
+echo "=== helper.log ==="
+cat "$HELPER_LOG"
+if [ ! -S "$SOCKET" ]; then
+    echo "GPU_SOCKET_MISSING"
+    kill "$helper" 2>/dev/null || true
+    exit 1
+fi
+
+echo "=== boot UML with virtio-gpu ==="
+# The rootfs is the device-side test copy and is mounted read-only in the
+# guest; the session directory is mounted through hostfs and supplies init.sh.
+# Extra arguments, e.g. uml_gpu_keep_bound=1, are word-split on purpose.
+# shellcheck disable=SC2086
+timeout "$TIMEOUT" "$KERNEL" "mem=$MEM" "ncpus=$NCPUS" "seccomp=$SECCOMP" \
+    panic=-1 con=null con0=null,fd:1 console=tty0 init=/um-init \
+    "ubd0=$ROOTFS" root=/dev/ubda ro \
+    "neoproot_session=$SESSION" \
+    "virtio_uml.device=$SOCKET:16" \
+    $EXTRA >"$BOOT_LOG" 2>&1
+rc=$?
+echo "UML_EXIT=$rc"
+echo "=== console tail ==="
+tail -40 "$BOOT_LOG"
+
+# The helper exits when UML closes the vhost-user connection.  Give it a
+# moment; if it is still there, stop it so the next run does not inherit it.
+i=0
+while kill -0 "$helper" 2>/dev/null &&
+    [ "$i" -lt 10 ]; do
+    sleep 0.5
+    i=$((i + 1))
+done
+if kill -0 "$helper" 2>/dev/null; then
+    echo "HELPER_STILL_RUNNING=1"
+    kill "$helper" 2>/dev/null || true
+    sleep 1
+    kill -9 "$helper" 2>/dev/null || true
+else
+    echo "HELPER_STILL_RUNNING=0"
+fi
+rm -f "$PIDFILE"
+echo "=== helper.log ==="
+cat "$HELPER_LOG"
+exit "$rc"

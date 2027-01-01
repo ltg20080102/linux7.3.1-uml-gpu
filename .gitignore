@@ -1,0 +1,6 @@
+# Build outputs, fetched sources, NDK tools and device images stay local.
+/build/
+*.o
+*.so
+*.pyc
+__pycache__/

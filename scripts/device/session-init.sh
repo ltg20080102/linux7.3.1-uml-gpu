@@ -1,0 +1,118 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+#
+# Guest-side VirGL/GLES probe, run by the rootfs /um-init through its existing
+# neoproot hostfs session mechanism (neoproot_session=<host directory>).  The
+# rootfs image is mounted read-only and is not modified; logs go to the hostfs
+# session directory.
+OUT=/run/neoproot
+exec >"$OUT/session.log" 2>&1
+set -u
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+export HOME=/tmp
+export XDG_CACHE_HOME=/tmp/.cache
+export MESA_SHADER_CACHE_DISABLE=true
+
+# /um-init only mounts /run on tmpfs.  The image is read-only, so give Mesa and
+# the probe a writable /tmp and /dev/shm.
+mkdir -p /tmp /dev/shm 2>/dev/null
+mount -t tmpfs tmpfs /tmp 2>/dev/null || true
+mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
+mkdir -p /tmp/.cache /dev/dri 2>/dev/null
+
+echo "GUEST_VIRGL_SESSION_BEGIN=1"
+echo "TMP_FSTYPE=$(awk '$2=="/tmp"{print $3}' /proc/mounts)"
+echo "GUEST_CMDLINE=$(cat /proc/cmdline)"
+echo "GUEST_UNAME=$(uname -a)"
+echo "GUEST_CPUS=$(nproc 2>/dev/null || echo unknown)"
+echo "CPUINFO_PROCESSORS=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || true)"
+echo "GUEST_ONLINE_CPUS=$(cat /sys/devices/system/cpu/online 2>/dev/null || echo unknown)"
+
+echo "--- dmesg (virtio/drm/gpu/console)"
+dmesg >"$OUT/dmesg.txt" 2>&1 || true
+grep -Ei 'virtio|drm|virgl|gpu|Console initialized|Initialized stdio|panic|BUG:|Oops|Call Trace' \
+    "$OUT/dmesg.txt" >"$OUT/dmesg-key.txt" 2>&1 || true
+cat "$OUT/dmesg-key.txt"
+
+echo "--- /dev/dri"
+ls -la /dev/dri 2>&1
+card0=0
+render=0
+[ -c /dev/dri/card0 ] && card0=1
+[ -c /dev/dri/renderD128 ] && render=1
+echo "DRM_CARD0_NODE=$card0"
+echo "DRM_RENDERD128_NODE=$render"
+echo "--- /sys/class/drm"
+ls -la /sys/class/drm 2>&1
+echo "--- /sys/bus/virtio/devices"
+ls -la /sys/bus/virtio/devices 2>&1
+if [ -e /sys/bus/virtio/drivers/virtio_gpu/virtio0 ]; then
+    echo "VIRTIO_GPU_BOUND=1"
+else
+    echo "VIRTIO_GPU_BOUND=0"
+fi
+
+echo "--- other device nodes"
+for n in /dev/udmabuf /dev/dma_heap/system /dev/fb0 /dev/tty0; do
+    ls -l "$n" 2>&1
+done
+
+echo "--- guest packages"
+for p in libegl-mesa0 libgl1-mesa-dri libgles2; do
+    dpkg-query -W -f='${Package}=${Version}\n' "$p" 2>/dev/null ||
+        echo "$p=absent"
+done
+
+echo "--- GLES probe"
+probe=0
+if [ -f "$OUT/gles_probe" ]; then
+    cp "$OUT/gles_probe" /tmp/gles_probe
+    chmod 755 /tmp/gles_probe
+    /tmp/gles_probe >"$OUT/gles.out" 2>&1
+    rc=$?
+    cat "$OUT/gles.out"
+    echo "GLES_RUN_RC=$rc"
+    if [ "$rc" = 0 ] &&
+        grep -q '^GLES_PROBE_OK=1$' "$OUT/gles.out" &&
+        grep -q '^GL_RENDERER_IS_VIRGL=1$' "$OUT/gles.out"; then
+        probe=1
+    fi
+else
+    echo "MISSING=$OUT/gles_probe"
+fi
+echo "GUEST_VIRGL_PROBE_OK=$probe"
+
+# 7.3.1 unregisters the virtio-gpu DRM device twice: once from
+# virtio_gpu_shutdown() during device_shutdown, then again from
+# virtio_gpu_remove() when UML tears its platform drivers down.  The second
+# drm_dev_unplug() panics in drm_client_sysrq_unregister() with
+# CONFIG_MAGIC_SYSRQ=y (the list is already LIST_POISON).  Unbinding first
+# leaves no shutdown callback for device_shutdown() to call.  The
+# uml_gpu_keep_bound=1 kernel argument skips the workaround so the kernel bug
+# can be reproduced.
+keep_bound=0
+for arg in $(cat /proc/cmdline); do
+    [ "$arg" = "uml_gpu_keep_bound=1" ] && keep_bound=1
+done
+if [ "$keep_bound" = 1 ]; then
+    echo "UNBIND_VIRTIO_GPU=skipped"
+else
+    unbound=0
+    for v in /sys/bus/virtio/devices/*; do
+        [ -e "$v/driver" ] || continue
+        d=$(basename "$(readlink -f "$v/driver")")
+        if [ "$d" = "virtio_gpu" ]; then
+            name=$(basename "$v")
+            echo "$name" > /sys/bus/virtio/drivers/virtio_gpu/unbind
+            echo "unbind=$name rc=$?"
+            unbound=1
+        fi
+    done
+    echo "UNBIND_VIRTIO_GPU=$unbound"
+fi
+echo "--- /dev/dri after probe"
+ls -l /dev/dri 2>&1
+echo "GUEST_VIRGL_SESSION_END=1"
+exit 0
