@@ -48,3 +48,32 @@ does not yet implement `virgl_renderer_resource_import_blob`; that path is
 pending the sealed-memfd physmem kernel. The patch's new code is MIT-licensed;
 the base upstream files retain the licensing ambiguity noted in
 `THIRD_PARTY_LICENSES.md`.
+
+## `uml-android-host-visible.patch`
+
+Local patch applied after the Venus patch, against the resulting
+`android/gpu_device.c` and `android/virgl.h`, SHA256
+`f359765656fb7b9dfe72965563be5c48621cbf962c06b7125b2d3c8bdcc8440c`.
+
+`UML_GPU_HOST_VISIBLE=1` (with `UML_GPU_VENUS=1`) adds:
+
+- `VHOST_USER_PROTOCOL_F_SLAVE_REQ` and `VHOST_USER_PROTOCOL_F_SHMEM` to the
+  advertised protocol features and answers `VHOST_USER_GET_SHMEM_CONFIG`
+  (request 44) with one region at shmid 1
+  (`VIRTIO_GPU_SHM_ID_HOST_VISIBLE`); size is
+  `UML_GPU_HOST_VISIBLE_MB` (default 1024);
+- `SET_SLAVE_REQ_FD` handling and a slave-request sender that passes a blob fd
+  with `SLAVE_SHMEM_MAP` (slave request 5, `VhostUserMMap` payload,
+  `MESSAGE_NEED_REPLY`) and asks the guest to drop it with
+  `SLAVE_SHMEM_UNMAP` (slave request 6);
+- blob bookkeeping from `RESOURCE_CREATE_BLOB`; on `RESOURCE_MAP_BLOB` it
+  exports the blob with `virgl_renderer_resource_export_blob` and hands a
+  `DMABUF` or `SHM` fd to the guest instead of mapping it locally; an `OPAQUE`
+  fd is rejected;
+- `VIRGL_RENDERER_USE_EXTERNAL_BLOB` in host-visible mode.
+
+The helper waits for the guest's ack before completing `RESOURCE_MAP_BLOB`,
+which orders the guest-side mapping registration before the guest can mmap.
+The matching guest changes live in the `um-arm64-host-visible` kernel branch
+(`virtio_uml` shared-memory region, slave-request fd handling and a
+phys-mapping registry in `arch/um/kernel/physmem.c`).

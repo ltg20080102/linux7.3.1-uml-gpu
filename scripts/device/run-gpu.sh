@@ -26,12 +26,15 @@ EXTRA=${UMLGPU_EXTRA_ARGS:-}
 VENUS=${UMLGPU_VENUS:-0}
 RENDER_SERVER=${UMLGPU_RENDER_SERVER:-$DIR/virgl-test/virgl_render_server}
 UDMABUF_TEST=${UMLGPU_UDMABUF_TEST:-0}
+HOST_VISIBLE=${UMLGPU_HOST_VISIBLE:-0}
+HOST_VISIBLE_MB=${UMLGPU_HOST_VISIBLE_MB:-1024}
 
 cd "$DIR" || exit 1
 mkdir -p "$DIR/uml"
 chmod 755 "$HELPER" "$KERNEL" "$SESSION/init.sh" "$SESSION/gles_probe" \
     "$DIR/run-gpu.sh" 2>/dev/null
 chmod 755 "$RENDER_SERVER" 2>/dev/null
+chmod 755 "$SESSION/vk_compute_probe" 2>/dev/null
 chmod 644 "$LIBRARY" 2>/dev/null
 
 # Reap a helper left by an earlier run of this test.
@@ -62,6 +65,12 @@ if [ "$UDMABUF_TEST" = 1 ]; then
     export UML_GPU_UDMABUF_TEST=1
 else
     unset UML_GPU_UDMABUF_TEST
+fi
+if [ "$HOST_VISIBLE" = 1 ]; then
+    export UML_GPU_HOST_VISIBLE=1
+    export UML_GPU_HOST_VISIBLE_MB="$HOST_VISIBLE_MB"
+else
+    unset UML_GPU_HOST_VISIBLE UML_GPU_HOST_VISIBLE_MB
 fi
 
 rm -f "$SOCKET" "$SOCKET.new" "$HELPER_LOG" "$BOOT_LOG"

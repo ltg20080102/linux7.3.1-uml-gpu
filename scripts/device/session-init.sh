@@ -121,6 +121,16 @@ if [ "$venus" = 1 ]; then
         grep -E 'MESA-VIRTIO|required kernel param|Failed to detect|ERROR|GPU[0-9]|driverName|deviceName' \
             "$OUT/vulkaninfo.err" "$OUT/vulkaninfo.out" 2>/dev/null | head -40
     fi
+    if [ -f "$OUT/vk_compute_probe" ]; then
+        cp "$OUT/vk_compute_probe" /tmp/vk_compute_probe
+        chmod 755 /tmp/vk_compute_probe
+        /tmp/vk_compute_probe >"$OUT/vk_compute_probe.out" 2>"$OUT/vk_compute_probe.err"
+        echo "VK_COMPUTE_RC=$?"
+        cat "$OUT/vk_compute_probe.out"
+        echo "--- vk_compute_probe key lines"
+        grep -E 'MESA-VIRTIO|HOST_VISIBLE|required kernel param|ERROR|Failed|VK_COMPUTE_DEVICE|VK_COMPUTE_OK|VK_COMPUTE_MISMATCHES' \
+            "$OUT/vk_compute_probe.err" | head -60
+    fi
 else
     echo "VENUS_GUEST_TEST=skipped"
 fi

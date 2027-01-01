@@ -11,6 +11,10 @@
 #   --venus          start the helper with UML_GPU_VENUS=1 and check guest
 #                    Vulkan.  A guest that reports the missing host-visible
 #                    kernel parameter yields RESULT=BLOCKED (exit 2).
+#   --host-visible   additionally start with UML_GPU_HOST_VISIBLE=1 (implies
+#                    --venus), push vk_compute_probe and require a guest
+#                    host-visible blob compute result.  No longer BLOCKED.
+#   --host-visible-mb MB  host-visible region size (default 1024).
 #   --udmabuf-test   pass UML_GPU_UDMABUF_TEST=1 to the helper diagnostic.
 #   --keep-bound     skip the guest unbind shutdown workaround (panic test).
 #
@@ -21,7 +25,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 ADB=${ADB:-adb}
 SERIAL=${ANDROID_SERIAL:-}
-ART=$ROOT/build/artifacts
+ART=${ART:-$ROOT/build/artifacts}
 KERNEL=${UML_KERNEL:-$ROOT/../build/gpu-artifacts-vtoff/linux-bionic}
 DEVICE_DIR=/data/local/tmp/uml-gpu
 DEVICE_ROOTFS=/data/local/tmp/armbian.ext4
@@ -30,6 +34,8 @@ TIMEOUT=200
 KEEP_BOUND=0
 VENUS=0
 UDMABUF_TEST=0
+HOST_VISIBLE=0
+HOST_VISIBLE_MB=${HOST_VISIBLE_MB:-1024}
 
 die() { echo "run-device-virgl-test: $*" >&2; exit 1; }
 
@@ -48,11 +54,16 @@ while [ $# -gt 0 ]; do
         --timeout) TIMEOUT=${2:?}; shift 2 ;;
         --keep-bound) KEEP_BOUND=1; shift ;;
         --venus) VENUS=1; shift ;;
+        --host-visible) HOST_VISIBLE=1; shift ;;
+        --host-visible-mb) HOST_VISIBLE_MB=${2:?}; shift 2 ;;
         --udmabuf-test) UDMABUF_TEST=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown argument: $1 (try --help)" ;;
     esac
 done
+if [ "$HOST_VISIBLE" = 1 ]; then
+    VENUS=1
+fi
 
 ADB_ARGS=()
 if [ -n "$SERIAL" ]; then
@@ -64,6 +75,9 @@ command -v "$ADB" >/dev/null || die "ADB not found: $ADB"
 extra_artifacts=()
 if [ "$VENUS" = 1 ]; then
     extra_artifacts=("$ART/vk_probe" "$ART/virgl_render_server")
+fi
+if [ "$HOST_VISIBLE" = 1 ]; then
+    extra_artifacts+=("$ART/vk_compute_probe")
 fi
 for file in "$ART/gpu_device" "$ART/libvirglrenderer.so" "$ART/gles_probe" \
     "$KERNEL" "${extra_artifacts[@]}"; do
@@ -91,6 +105,7 @@ rm -f "$LOGDIR"/*.log "$LOGDIR"/*.txt "$LOGDIR"/*.out
     sha256sum "$ART/gpu_device" "$ART/libvirglrenderer.so" "$ART/gles_probe"
     [ -f "$ART/vk_probe" ] && sha256sum "$ART/vk_probe"
     [ -f "$ART/virgl_render_server" ] && sha256sum "$ART/virgl_render_server"
+    [ -f "$ART/vk_compute_probe" ] && sha256sum "$ART/vk_compute_probe"
 } > "$LOGDIR/inputs.txt"
 [ -f "$ART/MANIFEST.txt" ] && cp "$ART/MANIFEST.txt" "$LOGDIR/artifacts-MANIFEST.txt"
 adb shell 'getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk' \
@@ -124,11 +139,16 @@ if [ "$VENUS" = 1 ]; then
     push_verified "$ART/virgl_render_server" \
         "$DEVICE_DIR/virgl-test/virgl_render_server" 755
 fi
+if [ "$HOST_VISIBLE" = 1 ]; then
+    push_verified "$ART/vk_compute_probe" \
+        "$DEVICE_DIR/session/vk_compute_probe" 755
+fi
 
 adb shell "rm -f '$DEVICE_DIR/session/session.log' '$DEVICE_DIR/session/gles.out' \
     '$DEVICE_DIR/session/dmesg.txt' '$DEVICE_DIR/session/dmesg-key.txt' \
     '$DEVICE_DIR/session/vk_probe.out' '$DEVICE_DIR/session/vk_probe.err' \
     '$DEVICE_DIR/session/vulkaninfo.out' '$DEVICE_DIR/session/vulkaninfo.err' \
+    '$DEVICE_DIR/session/vk_compute_probe.out' '$DEVICE_DIR/session/vk_compute_probe.err' \
     '$DEVICE_DIR/boot-gpu.out' '$DEVICE_DIR/virgl-test/helper.log'" >/dev/null
 
 extra_env="UMLGPU_VENUS='$VENUS'"
@@ -140,9 +160,13 @@ fi
 if [ "$UDMABUF_TEST" = 1 ]; then
     extra_env="$extra_env UMLGPU_UDMABUF_TEST='1'"
 fi
+if [ "$HOST_VISIBLE" = 1 ]; then
+    extra_env="$extra_env UMLGPU_HOST_VISIBLE='1' UMLGPU_HOST_VISIBLE_MB='$HOST_VISIBLE_MB'"
+fi
 
 echo "=== device run ==="
-adb shell "UMLGPU_ROOTFS='$DEVICE_ROOTFS' UMLGPU_KERNEL='$DEVICE_DIR/linux-bionic' \
+adb shell "UMLGPU_DIR='$DEVICE_DIR' UMLGPU_ROOTFS='$DEVICE_ROOTFS' \
+    UMLGPU_KERNEL='$DEVICE_DIR/linux-bionic' \
     UMLGPU_TIMEOUT='$TIMEOUT' $extra_env '$DEVICE_DIR/run-gpu.sh'" 2>&1 |
     tee "$LOGDIR/runner.log" || true
 
@@ -166,6 +190,8 @@ pull_file "$DEVICE_DIR/session/vk_probe.out" "$LOGDIR/vk_probe.out"
 pull_file "$DEVICE_DIR/session/vk_probe.err" "$LOGDIR/vk_probe.err"
 pull_file "$DEVICE_DIR/session/vulkaninfo.out" "$LOGDIR/vulkaninfo.out"
 pull_file "$DEVICE_DIR/session/vulkaninfo.err" "$LOGDIR/vulkaninfo.err"
+pull_file "$DEVICE_DIR/session/vk_compute_probe.out" "$LOGDIR/vk_compute_probe.out"
+pull_file "$DEVICE_DIR/session/vk_compute_probe.err" "$LOGDIR/vk_compute_probe.err"
 
 failures=0
 pass() { echo "PASS: $*"; }
@@ -255,15 +281,58 @@ if [ "$VENUS" = 1 ]; then
         fi
     elif grep -qF 'one of required kernel params (4 or 9) is missing' \
         "$LOGDIR/session.log"; then
-        pass "guest Venus reported the missing host-visible/guest-VRAM kernel parameter"
-        if grep -qF -- "-host_visible" "$LOGDIR/boot-gpu.out"; then
-            pass "kernel still reports host_visible unavailable"
+        if [ "$HOST_VISIBLE" = 1 ]; then
+            fail "guest still blocked on the host-visible/guest-VRAM kernel parameter"
         else
-            fail "guest blocked but kernel no longer reports -host_visible"
+            pass "guest Venus reported the missing host-visible/guest-VRAM kernel parameter"
+            if grep -qF -- "-host_visible" "$LOGDIR/boot-gpu.out"; then
+                pass "kernel still reports host_visible unavailable"
+            else
+                fail "guest blocked but kernel no longer reports -host_visible"
+            fi
+            venus_blocked=1
         fi
-        venus_blocked=1
     else
         fail "guest Vulkan produced no device and no recognized host-visible diagnostic"
+    fi
+    if [ "$HOST_VISIBLE" = 1 ]; then
+        need "$LOGDIR/helper.log" "Host-visible region enabled" \
+            "helper enabled the host-visible region"
+        need "$LOGDIR/helper.log" "SLAVE_REQ_CHANNEL_READY=1" \
+            "guest opened the vhost-user slave request channel"
+        need "$LOGDIR/boot-gpu.out" "+host_visible" \
+            "guest virtio-gpu reports +host_visible"
+        need "$LOGDIR/session.log" "VK_COMPUTE_BEGIN=1" \
+            "guest Vulkan compute probe started"
+        need "$LOGDIR/session.log" "VK_COMPUTE_PARAM_RESOURCE_BLOB=1" \
+            "guest VIRTGPU_PARAM_RESOURCE_BLOB is 1"
+        need "$LOGDIR/session.log" "VK_COMPUTE_PARAM_HOST_VISIBLE=1" \
+            "guest VIRTGPU_PARAM_HOST_VISIBLE is 1"
+        if grep -Eq '^VK_COMPUTE_DEVICE_NAME=.*Venus' "$LOGDIR/session.log"; then
+            pass "guest compute probe chose a Venus device"
+        else
+            fail "guest compute probe did not choose a Venus device"
+        fi
+        need "$LOGDIR/session.log" "VK_COMPUTE_CREATE_DEVICE=0" \
+            "guest vkCreateDevice succeeded"
+        need "$LOGDIR/session.log" "VK_COMPUTE_CREATE_PIPELINE=0" \
+            "guest compute pipeline creation succeeded"
+        need "$LOGDIR/session.log" "VK_COMPUTE_QUEUE_SUBMIT=0" \
+            "guest queue submission succeeded"
+        need "$LOGDIR/session.log" "VK_COMPUTE_WAIT_FENCE=0" \
+            "guest fence wait succeeded"
+        need "$LOGDIR/session.log" "VK_COMPUTE_FENCE=0" \
+            "guest compute fence completed"
+        need "$LOGDIR/session.log" "VK_COMPUTE_MISMATCHES=0" \
+            "guest compute result matched all elements"
+        need "$LOGDIR/session.log" "VK_COMPUTE_SAMPLE_OUTPUT=16" \
+            "guest compute sample output is 16"
+        need "$LOGDIR/session.log" "VK_COMPUTE_OK=1" \
+            "guest compute probe passed"
+        need "$LOGDIR/helper.log" "HOST_VISIBLE_MAP=1" \
+            "helper handed a blob fd to the guest"
+        forbid "$LOGDIR/helper.log" "HOST_VISIBLE_.*FAILED|SLAVE_REPLY" \
+            "helper reported no host-visible mapping failure"
     fi
     if [ "$UDMABUF_TEST" = 1 ]; then
         need "$LOGDIR/helper.log" "UDMABUF_TEST_BEGIN=1" \
