@@ -135,6 +135,45 @@ else
     echo "VENUS_GUEST_TEST=skipped"
 fi
 
+# Optional vkcube present-path test.  The rootfs already ships vulkan-tools;
+# this never installs anything.  The WSI is selected on the kernel command
+# line (uml_gpu_vkcube=<wayland|xcb|xlib|display>) because vkcube only links
+# the xcb/xlib/wayland/display backends and has no --headless mode.
+vkcube=0
+vkcube_wsi=
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in
+        uml_gpu_vkcube=*)
+            vkcube=1
+            vkcube_wsi=${arg#uml_gpu_vkcube=}
+            ;;
+    esac
+done
+echo "VKCUBE_GUEST_WANTED=$vkcube"
+if [ "$vkcube" = 1 ]; then
+    echo "VKCUBE_WSI=$vkcube_wsi"
+    if [ -x /usr/bin/vkcube ]; then
+        echo "VKCUBE_BIN=/usr/bin/vkcube"
+        /usr/bin/vkcube --help >"$OUT/vkcube-help.out" 2>&1 || true
+        echo "--- vkcube --help"
+        cat "$OUT/vkcube-help.out"
+        export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/virtio_icd.json
+        export VK_DRIVER_FILES=$VK_ICD_FILENAMES
+        export XDG_RUNTIME_DIR=/tmp
+        export XDG_CACHE_HOME=/tmp/.cache
+        timeout 30 /usr/bin/vkcube --wsi "$vkcube_wsi" --c 10 --suppress_popups \
+            >"$OUT/vkcube.out" 2>"$OUT/vkcube.err"
+        rc=$?
+        echo "VKCUBE_RC=$rc"
+        echo "--- vkcube stdout"
+        cat "$OUT/vkcube.out"
+        echo "--- vkcube stderr"
+        cat "$OUT/vkcube.err"
+    else
+        echo "VKCUBE_MISSING=1"
+    fi
+fi
+
 # 7.3.1 unregisters the virtio-gpu DRM device twice: once from
 # virtio_gpu_shutdown() during device_shutdown, then again from
 # virtio_gpu_remove() when UML tears its platform drivers down.  The second

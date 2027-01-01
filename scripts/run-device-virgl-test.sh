@@ -16,6 +16,10 @@
 #                    host-visible blob compute result.  No longer BLOCKED.
 #   --host-visible-mb MB  host-visible region size (default 1024).
 #   --udmabuf-test   pass UML_GPU_UDMABUF_TEST=1 to the helper diagnostic.
+#   --vkcube         run the rootfs /usr/bin/vkcube after the Vulkan probes;
+#                    defaults to --wsi display (VK_KHR_display).  The rootfs
+#                    must already ship vulkan-tools; nothing is installed.
+#   --vkcube-wsi WSI  vkcube --wsi value (display, wayland, xcb, xlib).
 #   --keep-bound     skip the guest unbind shutdown workaround (panic test).
 #
 # The device rootfs image is a test copy (default /data/local/tmp/armbian.ext4).
@@ -36,6 +40,7 @@ VENUS=0
 UDMABUF_TEST=0
 HOST_VISIBLE=0
 HOST_VISIBLE_MB=${HOST_VISIBLE_MB:-1024}
+VKCUBE_WSI=
 
 die() { echo "run-device-virgl-test: $*" >&2; exit 1; }
 
@@ -57,6 +62,8 @@ while [ $# -gt 0 ]; do
         --host-visible) HOST_VISIBLE=1; shift ;;
         --host-visible-mb) HOST_VISIBLE_MB=${2:?}; shift 2 ;;
         --udmabuf-test) UDMABUF_TEST=1; shift ;;
+        --vkcube) VKCUBE_WSI=${VKCUBE_WSI:-display}; shift ;;
+        --vkcube-wsi) VKCUBE_WSI=${2:?}; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown argument: $1 (try --help)" ;;
     esac
@@ -149,6 +156,8 @@ adb shell "rm -f '$DEVICE_DIR/session/session.log' '$DEVICE_DIR/session/gles.out
     '$DEVICE_DIR/session/vk_probe.out' '$DEVICE_DIR/session/vk_probe.err' \
     '$DEVICE_DIR/session/vulkaninfo.out' '$DEVICE_DIR/session/vulkaninfo.err' \
     '$DEVICE_DIR/session/vk_compute_probe.out' '$DEVICE_DIR/session/vk_compute_probe.err' \
+    '$DEVICE_DIR/session/vkcube.out' '$DEVICE_DIR/session/vkcube.err' \
+    '$DEVICE_DIR/session/vkcube-help.out' \
     '$DEVICE_DIR/boot-gpu.out' '$DEVICE_DIR/virgl-test/helper.log'" >/dev/null
 
 extra_env="UMLGPU_VENUS='$VENUS'"
@@ -162,6 +171,9 @@ if [ "$UDMABUF_TEST" = 1 ]; then
 fi
 if [ "$HOST_VISIBLE" = 1 ]; then
     extra_env="$extra_env UMLGPU_HOST_VISIBLE='1' UMLGPU_HOST_VISIBLE_MB='$HOST_VISIBLE_MB'"
+fi
+if [ -n "$VKCUBE_WSI" ]; then
+    extra_env="$extra_env UMLGPU_VKCUBE='$VKCUBE_WSI'"
 fi
 
 echo "=== device run ==="
@@ -192,6 +204,9 @@ pull_file "$DEVICE_DIR/session/vulkaninfo.out" "$LOGDIR/vulkaninfo.out"
 pull_file "$DEVICE_DIR/session/vulkaninfo.err" "$LOGDIR/vulkaninfo.err"
 pull_file "$DEVICE_DIR/session/vk_compute_probe.out" "$LOGDIR/vk_compute_probe.out"
 pull_file "$DEVICE_DIR/session/vk_compute_probe.err" "$LOGDIR/vk_compute_probe.err"
+pull_file "$DEVICE_DIR/session/vkcube.out" "$LOGDIR/vkcube.out"
+pull_file "$DEVICE_DIR/session/vkcube.err" "$LOGDIR/vkcube.err"
+pull_file "$DEVICE_DIR/session/vkcube-help.out" "$LOGDIR/vkcube-help.out"
 
 failures=0
 pass() { echo "PASS: $*"; }
@@ -337,6 +352,17 @@ if [ "$VENUS" = 1 ]; then
     if [ "$UDMABUF_TEST" = 1 ]; then
         need "$LOGDIR/helper.log" "UDMABUF_TEST_BEGIN=1" \
             "host helper ran the UDMABUF diagnostic on guest memory"
+    fi
+fi
+if [ -n "$VKCUBE_WSI" ]; then
+    need "$LOGDIR/session.log" "VKCUBE_GUEST_WANTED=1" \
+        "guest session ran vkcube"
+    need "$LOGDIR/session.log" "VKCUBE_BIN=/usr/bin/vkcube" \
+        "rootfs ships /usr/bin/vkcube"
+    if grep -q '^VKCUBE_RC=0$' "$LOGDIR/session.log"; then
+        pass "guest vkcube (--wsi $VKCUBE_WSI) exited 0"
+    else
+        fail "guest vkcube (--wsi $VKCUBE_WSI) did not exit 0"
     fi
 fi
 

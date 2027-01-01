@@ -28,6 +28,7 @@ RENDER_SERVER=${UMLGPU_RENDER_SERVER:-$DIR/virgl-test/virgl_render_server}
 UDMABUF_TEST=${UMLGPU_UDMABUF_TEST:-0}
 HOST_VISIBLE=${UMLGPU_HOST_VISIBLE:-0}
 HOST_VISIBLE_MB=${UMLGPU_HOST_VISIBLE_MB:-1024}
+VKCUBE=${UMLGPU_VKCUBE:-}
 
 cd "$DIR" || exit 1
 mkdir -p "$DIR/uml"
@@ -72,6 +73,11 @@ if [ "$HOST_VISIBLE" = 1 ]; then
 else
     unset UML_GPU_HOST_VISIBLE UML_GPU_HOST_VISIBLE_MB
 fi
+if [ -n "$VKCUBE" ]; then
+    vkcube_arg="uml_gpu_vkcube=$VKCUBE"
+else
+    vkcube_arg=
+fi
 
 rm -f "$SOCKET" "$SOCKET.new" "$HELPER_LOG" "$BOOT_LOG"
 setsid "$HELPER" "$LIBRARY" "$SOCKET" >"$HELPER_LOG" 2>&1 </dev/null &
@@ -102,7 +108,7 @@ timeout "$TIMEOUT" "$KERNEL" "mem=$MEM" "ncpus=$NCPUS" "seccomp=$SECCOMP" \
     "ubd0=$ROOTFS" root=/dev/ubda ro \
     "neoproot_session=$SESSION" \
     "virtio_uml.device=$SOCKET:16" \
-    $venus_arg $EXTRA >"$BOOT_LOG" 2>&1
+    $venus_arg $vkcube_arg $EXTRA >"$BOOT_LOG" 2>&1
 rc=$?
 echo "UML_EXIT=$rc"
 echo "=== console tail ==="
