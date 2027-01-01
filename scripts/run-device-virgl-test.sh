@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 #
-# Host-side runner for the Android VirGL helper on a rooted ARM64 phone.
-# It only uses ADB: pushes the prebuilt helper/library, the VT=n GPU UML
-# kernel, the guest GLES probe and the hostfs session scripts; boots the
-# device-side test rootfs read-only; pulls the logs; and checks the markers.
+# Host-side runner for the Android VirGL/Venus helper on a rooted ARM64 phone.
+# It only uses ADB: pushes the prebuilt helper/library (and, with --venus, the
+# render server and guest Vulkan probe), the VT=n GPU UML kernel, the guest
+# probes and the hostfs session scripts; boots the device-side test rootfs
+# read-only; pulls the logs; and checks the markers.
+#
+# Options:
+#   --venus          start the helper with UML_GPU_VENUS=1 and check guest
+#                    Vulkan.  A guest that reports the missing host-visible
+#                    kernel parameter yields RESULT=BLOCKED (exit 2).
+#   --udmabuf-test   pass UML_GPU_UDMABUF_TEST=1 to the helper diagnostic.
+#   --keep-bound     skip the guest unbind shutdown workaround (panic test).
 #
 # The device rootfs image is a test copy (default /data/local/tmp/armbian.ext4).
 # This script never pushes or modifies a rootfs image.
@@ -20,6 +28,8 @@ DEVICE_ROOTFS=/data/local/tmp/armbian.ext4
 LOGDIR=$ROOT/build/device-test
 TIMEOUT=200
 KEEP_BOUND=0
+VENUS=0
+UDMABUF_TEST=0
 
 die() { echo "run-device-virgl-test: $*" >&2; exit 1; }
 
@@ -37,6 +47,8 @@ while [ $# -gt 0 ]; do
         --logdir) LOGDIR=${2:?}; shift 2 ;;
         --timeout) TIMEOUT=${2:?}; shift 2 ;;
         --keep-bound) KEEP_BOUND=1; shift ;;
+        --venus) VENUS=1; shift ;;
+        --udmabuf-test) UDMABUF_TEST=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown argument: $1 (try --help)" ;;
     esac
@@ -49,10 +61,14 @@ fi
 adb() { "$ADB" "${ADB_ARGS[@]}" "$@"; }
 
 command -v "$ADB" >/dev/null || die "ADB not found: $ADB"
+extra_artifacts=()
+if [ "$VENUS" = 1 ]; then
+    extra_artifacts=("$ART/vk_probe" "$ART/virgl_render_server")
+fi
 for file in "$ART/gpu_device" "$ART/libvirglrenderer.so" "$ART/gles_probe" \
-    "$KERNEL"; do
+    "$KERNEL" "${extra_artifacts[@]}"; do
     [ -f "$file" ] ||
-        die "missing $file (run scripts/build-android.sh and scripts/build-gles-probe.sh)"
+        die "missing $file (run scripts/build-android.sh, build-gles-probe.sh and build-vk-probe.sh)"
 done
 command -v sha256sum >/dev/null || die "sha256sum is required"
 
@@ -73,6 +89,8 @@ rm -f "$LOGDIR"/*.log "$LOGDIR"/*.txt "$LOGDIR"/*.out
     echo "kernel=$KERNEL"
     sha256sum "$KERNEL"
     sha256sum "$ART/gpu_device" "$ART/libvirglrenderer.so" "$ART/gles_probe"
+    [ -f "$ART/vk_probe" ] && sha256sum "$ART/vk_probe"
+    [ -f "$ART/virgl_render_server" ] && sha256sum "$ART/virgl_render_server"
 } > "$LOGDIR/inputs.txt"
 [ -f "$ART/MANIFEST.txt" ] && cp "$ART/MANIFEST.txt" "$LOGDIR/artifacts-MANIFEST.txt"
 adb shell 'getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk' \
@@ -101,16 +119,26 @@ push_verified "$ART/libvirglrenderer.so" "$DEVICE_DIR/virgl-test/libvirglrendere
 push_verified "$ART/gles_probe" "$DEVICE_DIR/session/gles_probe" 755
 push_verified "$ROOT/scripts/device/session-init.sh" "$DEVICE_DIR/session/init.sh" 755
 push_verified "$ROOT/scripts/device/run-gpu.sh" "$DEVICE_DIR/run-gpu.sh" 755
+if [ "$VENUS" = 1 ]; then
+    push_verified "$ART/vk_probe" "$DEVICE_DIR/session/vk_probe" 755
+    push_verified "$ART/virgl_render_server" \
+        "$DEVICE_DIR/virgl-test/virgl_render_server" 755
+fi
 
 adb shell "rm -f '$DEVICE_DIR/session/session.log' '$DEVICE_DIR/session/gles.out' \
     '$DEVICE_DIR/session/dmesg.txt' '$DEVICE_DIR/session/dmesg-key.txt' \
+    '$DEVICE_DIR/session/vk_probe.out' '$DEVICE_DIR/session/vk_probe.err' \
+    '$DEVICE_DIR/session/vulkaninfo.out' '$DEVICE_DIR/session/vulkaninfo.err' \
     '$DEVICE_DIR/boot-gpu.out' '$DEVICE_DIR/virgl-test/helper.log'" >/dev/null
 
-extra_env=
+extra_env="UMLGPU_VENUS='$VENUS'"
 if [ "$KEEP_BOUND" = 1 ]; then
-    extra_env="UMLGPU_EXTRA_ARGS='uml_gpu_keep_bound=1'"
+    extra_env="$extra_env UMLGPU_EXTRA_ARGS='uml_gpu_keep_bound=1'"
     echo "keep-bound mode: guest will not unbind virtio-gpu before poweroff;"
     echo "the 7.3.1 DRM double-unregister panic is expected at shutdown."
+fi
+if [ "$UDMABUF_TEST" = 1 ]; then
+    extra_env="$extra_env UMLGPU_UDMABUF_TEST='1'"
 fi
 
 echo "=== device run ==="
@@ -134,6 +162,10 @@ pull_file "$DEVICE_DIR/session/session.log" "$LOGDIR/session.log"
 pull_file "$DEVICE_DIR/session/gles.out" "$LOGDIR/gles.out"
 pull_file "$DEVICE_DIR/session/dmesg-key.txt" "$LOGDIR/dmesg-key.txt"
 pull_file "$DEVICE_DIR/session/dmesg.txt" "$LOGDIR/dmesg.txt"
+pull_file "$DEVICE_DIR/session/vk_probe.out" "$LOGDIR/vk_probe.out"
+pull_file "$DEVICE_DIR/session/vk_probe.err" "$LOGDIR/vk_probe.err"
+pull_file "$DEVICE_DIR/session/vulkaninfo.out" "$LOGDIR/vulkaninfo.out"
+pull_file "$DEVICE_DIR/session/vulkaninfo.err" "$LOGDIR/vulkaninfo.err"
 
 failures=0
 pass() { echo "PASS: $*"; }
@@ -160,6 +192,7 @@ echo
 echo "=== checks ==="
 need "$LOGDIR/helper.log" "GPU ready" "host helper reached GPU ready"
 need "$LOGDIR/runner.log" "HELPER_STILL_RUNNING=0" "helper exited after UML disconnected"
+need "$LOGDIR/runner.log" "RENDER_SERVER_LEFTOVER=0" "render server cleaned up"
 need "$LOGDIR/boot-gpu.out" "Registering device virtio-uml.0 id=16" \
     "UML registered virtio device id 16"
 need "$LOGDIR/boot-gpu.out" "[drm] Initialized virtio_gpu" \
@@ -199,20 +232,63 @@ else
         "guest unbound virtio-gpu before poweroff"
 fi
 
-left=$(adb shell 'ps -A 2>/dev/null | grep gpu_device | grep -v grep || true' |
-    tr -d '\r')
+venus_blocked=0
+if [ "$VENUS" = 1 ]; then
+    need "$LOGDIR/helper.log" "Venus enabled" "helper started in Venus mode"
+    need "$LOGDIR/boot-gpu.out" "+resource_blob" \
+        "kernel negotiated VIRTIO_GPU_F_RESOURCE_BLOB"
+    need "$LOGDIR/boot-gpu.out" "+context_init" \
+        "kernel negotiated VIRTIO_GPU_F_CONTEXT_INIT"
+    need "$LOGDIR/boot-gpu.out" "cap set 2: id 4" \
+        "kernel discovered Venus capset id 4"
+    need "$LOGDIR/session.log" "VENUS_GUEST_WANTED=1" \
+        "guest session ran the Venus probe"
+    need "$LOGDIR/session.log" "VK_PROBE_BEGIN=1" "guest Vulkan probe started"
+    if grep -q '^GUEST_VENUS_VK_DEVICE=1$' "$LOGDIR/session.log"; then
+        pass "guest Vulkan enumerated a physical device"
+        need "$LOGDIR/vk_probe.out" "VK_PROBE_HAS_DEVICE=1" \
+            "vk_probe reports a physical device"
+        if grep -q '^VK_DEVICE_0_NAME=.*Venus' "$LOGDIR/vk_probe.out"; then
+            pass "guest Vulkan device name identifies Venus"
+        else
+            fail "guest Vulkan device name does not identify Venus"
+        fi
+    elif grep -qF 'one of required kernel params (4 or 9) is missing' \
+        "$LOGDIR/session.log"; then
+        pass "guest Venus reported the missing host-visible/guest-VRAM kernel parameter"
+        if grep -qF -- "-host_visible" "$LOGDIR/boot-gpu.out"; then
+            pass "kernel still reports host_visible unavailable"
+        else
+            fail "guest blocked but kernel no longer reports -host_visible"
+        fi
+        venus_blocked=1
+    else
+        fail "guest Vulkan produced no device and no recognized host-visible diagnostic"
+    fi
+    if [ "$UDMABUF_TEST" = 1 ]; then
+        need "$LOGDIR/helper.log" "UDMABUF_TEST_BEGIN=1" \
+            "host helper ran the UDMABUF diagnostic on guest memory"
+    fi
+fi
+
+left=$(adb shell 'ps -A 2>/dev/null | grep -E "gpu_device|virgl_render_server" |
+    grep -v grep || true' | tr -d '\r')
 if [ -n "$left" ]; then
-    fail "leftover gpu_device process on device"
-    echo "$left" > "$LOGDIR/leftover-gpu_device.txt"
+    fail "leftover gpu_device or render server process on device"
+    echo "$left" > "$LOGDIR/leftover-gpu-processes.txt"
 else
-    pass "no leftover gpu_device process"
+    pass "no leftover gpu_device or render server process"
 fi
 
 echo
 echo "logs: $LOGDIR"
-if [ "$failures" -eq 0 ]; then
-    echo "RESULT=PASS"
-    exit 0
+if [ "$failures" -ne 0 ]; then
+    echo "RESULT=FAIL failures=$failures"
+    exit 1
 fi
-echo "RESULT=FAIL failures=$failures"
-exit 1
+if [ "$VENUS" = 1 ] && [ "$venus_blocked" = 1 ]; then
+    echo "RESULT=BLOCKED venus guest: UML kernel has no host-visible shared-memory region"
+    exit 2
+fi
+echo "RESULT=PASS"
+exit 0

@@ -1,10 +1,11 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 #
-# Guest-side VirGL/GLES probe, run by the rootfs /um-init through its existing
-# neoproot hostfs session mechanism (neoproot_session=<host directory>).  The
-# rootfs image is mounted read-only and is not modified; logs go to the hostfs
-# session directory.
+# Guest-side VirGL/GLES probe, plus an optional Vulkan/Venus probe when the
+# kernel command line has uml_gpu_venus=1.  It is run by the rootfs /um-init
+# through its existing neoproot hostfs session mechanism
+# (neoproot_session=<host directory>).  The rootfs image is mounted read-only
+# and is not modified; logs go to the hostfs session directory.
 OUT=/run/neoproot
 exec >"$OUT/session.log" 2>&1
 set -u
@@ -29,6 +30,11 @@ echo "GUEST_UNAME=$(uname -a)"
 echo "GUEST_CPUS=$(nproc 2>/dev/null || echo unknown)"
 echo "CPUINFO_PROCESSORS=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || true)"
 echo "GUEST_ONLINE_CPUS=$(cat /sys/devices/system/cpu/online 2>/dev/null || echo unknown)"
+venus=0
+for arg in $(cat /proc/cmdline); do
+    [ "$arg" = "uml_gpu_venus=1" ] && venus=1
+done
+echo "VENUS_GUEST_WANTED=$venus"
 
 echo "--- dmesg (virtio/drm/gpu/console)"
 dmesg >"$OUT/dmesg.txt" 2>&1 || true
@@ -60,7 +66,7 @@ for n in /dev/udmabuf /dev/dma_heap/system /dev/fb0 /dev/tty0; do
 done
 
 echo "--- guest packages"
-for p in libegl-mesa0 libgl1-mesa-dri libgles2; do
+for p in libegl-mesa0 libgl1-mesa-dri libgles2 libvulkan1 mesa-vulkan-drivers; do
     dpkg-query -W -f='${Package}=${Version}\n' "$p" 2>/dev/null ||
         echo "$p=absent"
 done
@@ -83,6 +89,41 @@ else
     echo "MISSING=$OUT/gles_probe"
 fi
 echo "GUEST_VIRGL_PROBE_OK=$probe"
+
+echo "--- Vulkan / Venus probe"
+if [ "$venus" = 1 ]; then
+    export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/virtio_icd.json
+    export VK_DRIVER_FILES=$VK_ICD_FILENAMES
+    export VN_DEBUG=init,result,wsi
+    export MESA_LOG=file
+    export MESA_LOG_LEVEL=debug
+    export VK_LOADER_DEBUG=error,warn
+    vk_device=0
+    if [ -f "$OUT/vk_probe" ]; then
+        cp "$OUT/vk_probe" /tmp/vk_probe
+        chmod 755 /tmp/vk_probe
+        /tmp/vk_probe >"$OUT/vk_probe.out" 2>"$OUT/vk_probe.err"
+        echo "VK_PROBE_RC=$?"
+        cat "$OUT/vk_probe.out"
+        echo "--- vk_probe ICD/loader key lines"
+        grep -E 'MESA-VIRTIO|required kernel param|Failed to detect|ERROR|VK_DEVICE|VK_PHYSICAL' \
+            "$OUT/vk_probe.err" | head -40
+        grep -q '^VK_PROBE_HAS_DEVICE=1$' "$OUT/vk_probe.out" && vk_device=1
+    else
+        echo "MISSING=$OUT/vk_probe"
+    fi
+    echo "GUEST_VENUS_VK_DEVICE=$vk_device"
+    if [ -x /usr/bin/vulkaninfo ]; then
+        /usr/bin/vulkaninfo --summary >"$OUT/vulkaninfo.out" 2>"$OUT/vulkaninfo.err"
+        echo "VULKANINFO_RC=$?"
+        head -40 "$OUT/vulkaninfo.out"
+        echo "--- vulkaninfo key lines"
+        grep -E 'MESA-VIRTIO|required kernel param|Failed to detect|ERROR|GPU[0-9]|driverName|deviceName' \
+            "$OUT/vulkaninfo.err" "$OUT/vulkaninfo.out" 2>/dev/null | head -40
+    fi
+else
+    echo "VENUS_GUEST_TEST=skipped"
+fi
 
 # 7.3.1 unregisters the virtio-gpu DRM device twice: once from
 # virtio_gpu_shutdown() during device_shutdown, then again from

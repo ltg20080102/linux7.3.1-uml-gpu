@@ -77,6 +77,8 @@ sha256_check "$UML_ANDROID_VIRGL_PATCH_SHA256" \
     "$UPSTREAM/uml-android/android/virgl.patch"
 sha256_check "$UML_ANDROID_VIRGL_PATCH_SHA256" \
     "$ROOT/patches/virglrenderer-android-egl.patch"
+sha256_check "$UML_ANDROID_HELPER_PATCH_SHA256" \
+    "$ROOT/patches/uml-android-venus.patch"
 
 fetch_commit virglrenderer "$VIRGLRENDERER_REPOSITORY" "$VIRGLRENDERER_COMMIT"
 

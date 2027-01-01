@@ -1,10 +1,11 @@
 #!/system/bin/sh
 # SPDX-License-Identifier: MIT
 #
-# Device-side VirGL runner.  Starts the headless virglrenderer helper, waits
-# for its vhost-user socket, boots one UML guest with virtio-gpu, and collects
-# the helper and guest logs.  It runs as the current ADB UID; our tests used
-# root, but the helper itself also starts as uid 2000.
+# Device-side VirGL/Venus runner.  Starts the headless virglrenderer helper,
+# waits for its vhost-user socket, boots one UML guest with virtio-gpu, and
+# collects the helper and guest logs.  UMLGPU_VENUS=1 enables the Venus mode
+# (UML_GPU_VENUS=1 plus the render server).  It runs as the current ADB UID; our
+# tests used root, but the helper itself also starts as uid 2000.
 set -u
 
 DIR=${UMLGPU_DIR:-/data/local/tmp/uml-gpu}
@@ -22,11 +23,15 @@ MEM=${UMLGPU_MEM:-512M}
 NCPUS=${UMLGPU_NCPUS:-4}
 SECCOMP=${UMLGPU_SECCOMP:-on}
 EXTRA=${UMLGPU_EXTRA_ARGS:-}
+VENUS=${UMLGPU_VENUS:-0}
+RENDER_SERVER=${UMLGPU_RENDER_SERVER:-$DIR/virgl-test/virgl_render_server}
+UDMABUF_TEST=${UMLGPU_UDMABUF_TEST:-0}
 
 cd "$DIR" || exit 1
 mkdir -p "$DIR/uml"
 chmod 755 "$HELPER" "$KERNEL" "$SESSION/init.sh" "$SESSION/gles_probe" \
     "$DIR/run-gpu.sh" 2>/dev/null
+chmod 755 "$RENDER_SERVER" 2>/dev/null
 chmod 644 "$LIBRARY" 2>/dev/null
 
 # Reap a helper left by an earlier run of this test.
@@ -41,7 +46,23 @@ for p in /proc/[0-9]*; do
         *"$SOCKET"*) kill "${p##*/}" 2>/dev/null || true ;;
     esac
 done
+pkill -x virgl_render_server 2>/dev/null || true
 sleep 1
+
+if [ "$VENUS" = 1 ]; then
+    [ -x "$RENDER_SERVER" ] || { echo "MISSING_RENDER_SERVER=$RENDER_SERVER"; exit 1; }
+    export UML_GPU_VENUS=1
+    export RENDER_SERVER_EXEC_PATH="$RENDER_SERVER"
+    venus_arg=uml_gpu_venus=1
+else
+    unset UML_GPU_VENUS RENDER_SERVER_EXEC_PATH
+    venus_arg=
+fi
+if [ "$UDMABUF_TEST" = 1 ]; then
+    export UML_GPU_UDMABUF_TEST=1
+else
+    unset UML_GPU_UDMABUF_TEST
+fi
 
 rm -f "$SOCKET" "$SOCKET.new" "$HELPER_LOG" "$BOOT_LOG"
 setsid "$HELPER" "$LIBRARY" "$SOCKET" >"$HELPER_LOG" 2>&1 </dev/null &
@@ -72,7 +93,7 @@ timeout "$TIMEOUT" "$KERNEL" "mem=$MEM" "ncpus=$NCPUS" "seccomp=$SECCOMP" \
     "ubd0=$ROOTFS" root=/dev/ubda ro \
     "neoproot_session=$SESSION" \
     "virtio_uml.device=$SOCKET:16" \
-    $EXTRA >"$BOOT_LOG" 2>&1
+    $venus_arg $EXTRA >"$BOOT_LOG" 2>&1
 rc=$?
 echo "UML_EXIT=$rc"
 echo "=== console tail ==="
@@ -95,6 +116,14 @@ else
     echo "HELPER_STILL_RUNNING=0"
 fi
 rm -f "$PIDFILE"
+left=$(ps -A 2>/dev/null | grep virgl_render_server | grep -v grep || true)
+if [ -n "$left" ]; then
+    echo "RENDER_SERVER_LEFTOVER=1"
+    echo "$left"
+    pkill -x virgl_render_server 2>/dev/null || true
+else
+    echo "RENDER_SERVER_LEFTOVER=0"
+fi
 echo "=== helper.log ==="
 cat "$HELPER_LOG"
 exit "$rc"

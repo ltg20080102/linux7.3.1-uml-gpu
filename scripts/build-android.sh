@@ -20,6 +20,7 @@ TOOLS=$WORK/tools
 UPSTREAM=$WORK/upstream
 DOWNLOADS=$WORK/downloads
 BUILD=$WORK/build
+HELPER_SRC=$BUILD/uml-android
 JOBS=${JOBS:-4}
 
 die() { echo "build-android: $*" >&2; exit 1; }
@@ -76,12 +77,14 @@ EOF
     export TMPDIR=${TMPDIR:-/tmp}
     if ! python3 -m mesonbuild.mesonmain setup \
         "$BUILD/virgl-build" "$BUILD/virgl-src" --cross-file "$BUILD/android.cross" \
-        -Dplatforms=egl -Dbuildtype=release -Dcheck-gl-errors=false \
+        -Dplatforms=egl -Dvenus=true -Dvulkan-dload=true \
+        -Dbuildtype=release -Dcheck-gl-errors=false \
         -Dc_link_args=-Wl,-z,max-page-size=16384 >"$BUILD/meson-setup.log" 2>&1; then
         tail -40 "$BUILD/meson-setup.log" >&2
         exit 1
     fi
-    if ! ninja -C "$BUILD/virgl-build" -j"$JOBS" src/libvirglrenderer.so \
+    if ! ninja -C "$BUILD/virgl-build" -j"$JOBS" \
+        src/libvirglrenderer.so server/virgl_render_server \
         >"$BUILD/ninja.log" 2>&1; then
         tail -60 "$BUILD/ninja.log" >&2
         exit 1
@@ -91,13 +94,23 @@ EOF
 export PATH="$TOOLCHAIN/bin:$PATH"
 llvm-strip --strip-unneeded -o "$ART/libvirglrenderer.so" \
     "$BUILD/virgl-build/src/libvirglrenderer.so"
+llvm-strip --strip-unneeded -o "$ART/virgl_render_server" \
+    "$BUILD/virgl-build/server/virgl_render_server"
 cp "$BUILD/virgl-src/src/virglrenderer.h" \
     "$BUILD/virgl-build/src/virgl-version.h" "$ART/include/"
+
+rm -rf "$HELPER_SRC"
+mkdir -p "$HELPER_SRC/android"
+cp "$UPSTREAM/uml-android/android/gpu_device.c" \
+    "$UPSTREAM/uml-android/android/virgl.h" \
+    "$UPSTREAM/uml-android/android/uml_mailbox.h" "$HELPER_SRC/android/"
+patch --batch --forward -d "$HELPER_SRC" -p1 \
+    < "$ROOT/patches/uml-android-venus.patch"
 
 clang --target="aarch64-linux-android${ANDROID_API}" \
     --sysroot="$TOOLCHAIN/sysroot" -L"$CLANG_RUNTIME" \
     -fPIE -pie -O2 -Wall -Wextra -Werror -Wl,-z,max-page-size=16384 \
-    -I"$ART/include" "$UPSTREAM/uml-android/android/gpu_device.c" \
+    -I"$ART/include" "$HELPER_SRC/android/gpu_device.c" \
     -o "$ART/gpu_device"
 
 cp "$BUILD/virgl-src/COPYING" "$ART/licenses/COPYING-virglrenderer"
@@ -111,19 +124,24 @@ cp "$BUILD/virgl-src/subprojects/libepoxy/COPYING" "$ART/licenses/COPYING-libepo
     echo "uml_android_commit=$UML_ANDROID_COMMIT"
     echo "virglrenderer_commit=$VIRGLRENDERER_COMMIT"
     echo "virglrenderer_version=$VIRGLRENDERER_VERSION"
+    echo "virglrenderer_venus=true"
+    echo "virglrenderer_vulkan_dload=true"
+    echo "virglrenderer_render_server=virgl_render_server"
     echo "virgl_patch=patches/virglrenderer-android-egl.patch"
     echo "virgl_patch_sha256=$UML_ANDROID_VIRGL_PATCH_SHA256"
+    echo "helper_patch=patches/uml-android-venus.patch"
+    echo "helper_patch_sha256=$UML_ANDROID_HELPER_PATCH_SHA256"
     echo "libepoxy_version=$LIBEPOXY_VERSION"
     echo "meson_version=$MESON_VERSION"
     echo "meson_url=$MESON_URL"
     echo "meson_sha256=$MESON_SHA256"
-    echo "helper_arguments=headless: gpu_device LIBRARY SOCKET"
+    echo "helper_arguments=headless: gpu_device LIBRARY SOCKET; UML_GPU_VENUS=1 enables Venus"
     echo "virglrenderer_platforms=egl"
-    echo "virglrenderer_venus=false"
+    echo "helper_runtime_env=UML_GPU_VENUS, RENDER_SERVER_EXEC_PATH"
     echo "files:"
-    (cd "$ART" && sha256sum gpu_device libvirglrenderer.so)
+    (cd "$ART" && sha256sum gpu_device libvirglrenderer.so virgl_render_server)
 } > "$ART/MANIFEST.txt"
-(cd "$ART" && sha256sum gpu_device libvirglrenderer.so > SHA256SUMS)
+(cd "$ART" && sha256sum gpu_device libvirglrenderer.so virgl_render_server > SHA256SUMS)
 
 echo "built:"
 sed 's/^/  /' "$ART/SHA256SUMS"

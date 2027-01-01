@@ -13,6 +13,38 @@ to virglrenderer commit `ca50e008863837e094747a69974dde3ae148aeaa` (1.3.0).
 
 It links libepoxy as a static subproject, uses Android's default EGL display
 without GBM, disables the Adreno dual-source-blend and implicit-MSAA features,
-and enables integer shader inputs for GLES. No local changes have been added to
-the patch in this round. See `THIRD_PARTY_LICENSES.md` for the upstream
-licensing status of the helper files.
+and enables integer shader inputs for GLES. The upstream patch is unchanged
+locally. See `THIRD_PARTY_LICENSES.md` for the upstream licensing status of the
+helper files.
+
+## `uml-android-venus.patch`
+
+Local patch against `android/gpu_device.c` and `android/virgl.h` from the same
+upstream commit `cdcdfc9ecf186b6cae02a4975e429781590bc15d`, SHA256
+`a6b948fb8eb7d097460d008ef570e4f0269d0c0b9f09741de54c2e119dd89fbb`.
+
+`scripts/fetch-deps.sh` verifies this hash and the pinned upstream file hashes.
+`scripts/build-android.sh` copies the three needed upstream files into a build
+directory and applies this patch with `patch -p1`; the fetched upstream tree
+stays pristine.
+
+The patch adds:
+
+- `UML_GPU_VENUS=1`: enables `VIRGL_RENDERER_VENUS`,
+  `VIRGL_RENDERER_RENDER_SERVER`, `VIRGL_RENDERER_THREAD_SYNC` and
+  `VIRGL_RENDERER_ASYNC_FENCE_CB`;
+- negotiation of `VIRTIO_GPU_F_RESOURCE_UUID`, `VIRTIO_GPU_F_RESOURCE_BLOB` and
+  `VIRTIO_GPU_F_CONTEXT_INIT`, and the Venus capset id 4;
+- blob create/map/unmap, UUID assignment, `context_init` context creation, and
+  blob memory used for Venus;
+- per-context timeline fences for commands with
+  `VIRTIO_GPU_FLAG_INFO_RING_IDX` (and legacy ctx0 fences otherwise), with an
+  async-safe callback queue;
+- render server path handling and cleanup, plus the opt-in
+  `UML_GPU_UDMABUF_TEST=1` diagnostic for the received vhost-user memory fds.
+
+`VIRTIO_GPU_F_BLOB_ALIGNMENT` is deliberately not advertised. The host helper
+does not yet implement `virgl_renderer_resource_import_blob`; that path is
+pending the sealed-memfd physmem kernel. The patch's new code is MIT-licensed;
+the base upstream files retain the licensing ambiguity noted in
+`THIRD_PARTY_LICENSES.md`.
